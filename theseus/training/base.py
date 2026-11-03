@@ -207,7 +207,6 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         self._step_flops = 0.0
         self._flops_restored = False
         super().__init__(spec, base=base)
-        self._debug_config = copy.deepcopy(current_config())
         preview = spec.model_copy(update={"hardware": spec.hardware.redacted()})
         logger.info(f"TOPOLOGY | \n{preview.model_dump_json(indent=2)}\n")
 
@@ -217,6 +216,8 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         logger.debug("TRAINER | Initializing Topology")
         topology = self._init_topology(spec)
         self.model  # Hydrate while the configuration context is active.
+        # Snapshot after hydration, from_pretrained patches its architecture in.
+        self._debug_config = copy.deepcopy(current_config())
         self.data_seed = int(jax_random.key_data(self.key)[-1])
         self.key, self.init_key, self.dropout_key = jax_random.split(self.key, num=3)
         # Populate both caches while configuration is active, before JAX tracing.

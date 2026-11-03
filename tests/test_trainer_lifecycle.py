@@ -76,6 +76,7 @@ def test_specialized_trainer_checkpoint_lifecycle(tmp_path, trainer_type, state_
 @pytest.mark.parametrize("evaluation", [False, True])
 def test_backbone_initialization_uses_native_setup(tmp_path, monkeypatch, evaluation):
     from flax.core import freeze
+    from theseus.config import patch
     from theseus.training.backbone import BackbonedTrainer
     from theseus.experiments.benchmark import BackboneEvaluate
 
@@ -100,11 +101,20 @@ def test_backbone_initialization_uses_native_setup(tmp_path, monkeypatch, evalua
     model = TinyModel(param_dtype="float32", activation_dtype="float32")
     params = freeze(jax.device_get(model.init(jax.random.PRNGKey(7), jnp.zeros((1, 4), dtype=jnp.int32))["params"]))
     module = "theseus.experiments.benchmark" if evaluation else "theseus.training.backbone"
-    monkeypatch.setattr(f"{module}.load_backbone", lambda: (model, params))
+
+    def load_backbone():
+        # Like from_pretrained, patch the loaded architecture into the live config.
+        with patch() as live:
+            live.architecture.n_embd = 8
+        return model, params
+
+    monkeypatch.setattr(f"{module}.load_backbone", load_backbone)
     with configuration(cfg):
         job = Owned(ExecutionSpec.local(str(tmp_path)))
         assert not hasattr(job, "state")
         try:
+            if not evaluation:
+                assert OmegaConf.select(job._debug_config, "architecture.n_embd") == 8
             job.setup()
             initial = job.state
             job.setup()

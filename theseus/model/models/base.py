@@ -18,6 +18,11 @@ class GPT(Module):
     n_layers: int = field("architecture/n_layers", default=32)
     n_embd: int = field("architecture/n_embd", default=2048)
     rope: bool = field("architecture/rope", default=True)
+    nope: bool = field("architecture/nope", default=False)
+    sinusoidal_positions: bool = field(
+        "architecture/sinusoidal_positions", default=False
+    )
+    sinusoidal_base: float = field("architecture/sinusoidal_base", default=10000.0)
     block_size: int = field("architecture/block_size", default=512)
     dropout: float = field("architecture/dropout", default=0.0)
     vocab_size: int = field("architecture/vocab_size", default=100288)
@@ -70,8 +75,20 @@ class GPT(Module):
             self._param_dtype,
         )  # type: ignore
 
-        # Positional embedding table (only when not using RoPE)
-        if not self.rope:
+        self.setup_positions()
+
+        self.drop = nn.Dropout(rate=self.dropout)
+        self.blocks = [configure(Block) for _ in range(self.n_layers)]
+        self.ln_f = configure(LayerNorm)
+
+    def setup_positions(self) -> None:
+        """Allocate only learned positions; fixed encodings have no state."""
+        assert sum((self.rope, self.nope, self.sinusoidal_positions)) <= 1, (
+            "NoPE and RoPE are mutually exclusive; sinusoidal positions exclude both"
+        )
+        if self.sinusoidal_positions and self.sinusoidal_base <= 1:
+            raise ValueError("sinusoidal_base must be greater than one")
+        if not (self.rope or self.nope or self.sinusoidal_positions):
             self.wpe: jax.Array = self.param(
                 "wpe",
                 nn.with_logical_partitioning(
@@ -82,22 +99,42 @@ class GPT(Module):
                 self._param_dtype,
             )  # type: ignore
 
-        self.drop = nn.Dropout(rate=self.dropout)
-        self.blocks = [configure(Block) for _ in range(self.n_layers)]
-        self.ln_f = configure(LayerNorm)
+    def embed_positions(
+        self, x: jax.Array, padding_mask: Optional[jax.Array] = None
+    ) -> jax.Array:
+        """Add learned or Vaswani et al. (2017, section 3.5) input positions."""
+        if self.rope or self.nope:
+            return x
+        pos = jnp.arange(x.shape[-2])
+        if padding_mask is not None:
+            pos = jnp.maximum(jnp.cumsum(padding_mask, axis=-1, dtype=jnp.int32) - 1, 0)
+        if self.sinusoidal_positions:
+            # Adjacent sine/cosine channels share base ** (2i / width).
+            channels = jnp.arange(self.n_embd)
+            angles = pos[..., None].astype(jnp.float32) / jnp.power(
+                self.sinusoidal_base, (2 * (channels // 2)) / self.n_embd
+            )
+            positions = jnp.where(channels % 2 == 0, jnp.sin(angles), jnp.cos(angles))
+            # Match the 0.02 RMS of GPT's initialized learned position vectors.
+            positions = positions * (0.02 * 2**0.5)
+        else:
+            positions = jnp.take(self.wpe, pos, axis=0)
+        return x + positions.astype(x.dtype)
 
-    def embed(self, idx: jax.Array, deterministic: bool = False, **kwargs: Any) -> Any:
+    def embed(
+        self,
+        idx: jax.Array,
+        deterministic: bool = False,
+        *,
+        padding_mask: Optional[jax.Array] = None,
+        **kwargs: Any,
+    ) -> Any:
         """Compute token and positional embeddings given inputs."""
-
-        _, t = idx.shape
 
         # Token embeddings
         x = jnp.take(self.wte, idx, axis=0).astype(self._activation_dtype)
 
-        # Positional embeddings (only when not using RoPE)
-        if not self.rope:
-            pos = jnp.arange(0, t)
-            x = x + jnp.take(self.wpe, pos, axis=0).astype(self._activation_dtype)
+        x = self.embed_positions(x, padding_mask)
 
         x = self.drop(x, deterministic=deterministic)
 
@@ -223,7 +260,7 @@ class GPT(Module):
         )
 
         # get embeddings
-        x = self.embed(idx, deterministic, **kwargs)
+        x = self.embed(idx, deterministic, padding_mask=padding_mask, **kwargs)
 
         # Transformer blocks
         x = self.decode(

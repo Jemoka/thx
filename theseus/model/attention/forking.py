@@ -34,6 +34,7 @@ class ForkingAttention(RopeAttention):
 
     block_size: int = field("architecture/block_size", default=512)
     max_block_size: int = field("architecture/max_block_size", default=1024)
+    use_rope: bool = field("architecture/rope", default=True)
     use_fork_channel: bool = field("architecture/use_fork_channel", default=True)
 
     def preprocess_qkv(
@@ -52,17 +53,18 @@ class ForkingAttention(RopeAttention):
                 "cumulative_scores and token_index must be provided for ForkingAttention"
             )
 
-        token_counts = jnp.zeros(
-            (*token_index.shape[:-1], self.block_size), dtype=token_index.dtype
-        )
-        token_counts = token_counts.at[
-            jnp.arange(token_counts.shape[0])[:, None], token_index
-        ].add(1)
-        partial_rotations = jnp.cumsum(
-            jnp.take_along_axis(1 / (token_counts + 1e-10), token_index, axis=-1),
-            axis=-1,
-        )
-        q, k = self.rope(q, k, t=partial_rotations)
+        if self.use_rope:
+            token_counts = jnp.zeros(
+                (*token_index.shape[:-1], self.block_size), dtype=token_index.dtype
+            )
+            token_counts = token_counts.at[
+                jnp.arange(token_counts.shape[0])[:, None], token_index
+            ].add(1)
+            partial_rotations = jnp.cumsum(
+                jnp.take_along_axis(1 / (token_counts + 1e-10), token_index, axis=-1),
+                axis=-1,
+            )
+            q, k = self.rope(q, k, t=partial_rotations)
         if self.use_fork_channel:
             q = q.at[:, :, :, -1].set(jnp.ones_like(q[:, :, :, -1]))
             # cumulative_scores: (B, T) → broadcast to (B, T, H)

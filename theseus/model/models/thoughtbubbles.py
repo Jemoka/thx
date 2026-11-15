@@ -65,7 +65,7 @@ class Thoughtbubbles(GPT):
         assert self.vocab_size is not None
         assert self.block_size is not None
 
-        # Token embedding table (no positional - using RoPE in attention)
+        # Token embedding table
         self.wte: jax.Array = self.param(
             "wte",
             nn.with_logical_partitioning(
@@ -75,6 +75,8 @@ class Thoughtbubbles(GPT):
             (self.vocab_size, self.n_embd),
             jnp.float32,
         )  # type: ignore
+
+        self.setup_positions()
 
         self.drop = nn.Dropout(rate=self.dropout)
 
@@ -88,7 +90,12 @@ class Thoughtbubbles(GPT):
         self.ln_f = configure(LayerNorm)
 
     def embed(
-        self, idx: jax.Array, deterministic: bool = False, **kwargs: Any
+        self,
+        idx: jax.Array,
+        deterministic: bool = False,
+        *,
+        padding_mask: Optional[jax.Array] = None,
+        **kwargs: Any,
     ) -> Tuple[jax.Array, jax.Array, jax.Array]:
         """
         Compute token embeddings and initialize forking state.
@@ -96,8 +103,9 @@ class Thoughtbubbles(GPT):
         """
         b, t = idx.shape
 
-        # Token embeddings (no positional - RoPE handles position)
+        # Add absolute input positions once, before any fork copies content.
         x = jnp.take(self.wte, idx, axis=0).astype(jnp.bfloat16)
+        x = self.embed_positions(x, padding_mask)
         x = self.drop(x, deterministic=deterministic)
 
         # Initialize forking state
@@ -211,7 +219,9 @@ class Thoughtbubbles(GPT):
         )
 
         # Embed tokens and initialize forking state
-        x, cumulative_scores, token_index = self.embed(idx, deterministic, **kwargs)
+        x, cumulative_scores, token_index = self.embed(
+            idx, deterministic, padding_mask=padding_mask, **kwargs
+        )
         self.sow("plots", "embeddings", x)
 
         # Process through transformer blocks

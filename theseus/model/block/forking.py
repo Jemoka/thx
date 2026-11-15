@@ -264,12 +264,11 @@ class ForkingBlock(ThoughtBlock):
         The caller applies replacements only to new children, keeping selection
         fixed-size for JAX and retaining keep children unchanged.
         """
+        initializer = nn.initializers.normal(stddev=1 / jnp.sqrt(self.n_embd))
         embedding = self.param(
             "fork_embedding",
             nn.with_logical_partitioning(
-                lambda rng, shape: (
-                    jax.random.normal(rng, shape) * (1 / jnp.sqrt(self.n_embd))
-                ),
+                initializer,
                 (Axes.N_EMBD.value,),
             ),
             (self.n_embd,),

@@ -40,6 +40,7 @@ from clickhouse_connect.driver.exceptions import OperationalError
 import jax
 import pyarrow as pa
 from flax import serialization
+from loguru import logger
 
 from theseus.base import JobSpec, Node, PyTree
 from theseus.base.hardware import Cluster, HardwareResult, local as local_hardware
@@ -47,6 +48,11 @@ from theseus.base.hardware import Cluster, HardwareResult, local as local_hardwa
 
 _VALUE_BATCH_SIZE = 4096
 _VALUE_FLUSH_SECONDS = 30.0
+_VALUE_ATTEMPTS = 6
+_VALUE_RETRY_DELAY_SECONDS = 5
+_VALUE_RETRY_MAX_DELAY_SECONDS = 60
+_RECORD_ATTEMPTS = 3
+_RECORD_RETRY_DELAY_SECONDS = 5
 _METADATA_TYPES: dict[str, str] = {
     "_x_blob": "String",
     "_x_checkpoint": "Bool",
@@ -346,15 +352,23 @@ class ObjectStore(ObjectReader):
         # we are not doing here but just fyi.
 
         if jax.process_index() == 0:
-            try:
-                with open(value / "nodespec.json", "x") as f:
-                    f.write(node.model_dump_json())
-            except FileExistsError:
-                existing = Node.model_validate_json(
-                    (value / "nodespec.json").read_text()
-                )
-                if existing.serialize() != node.serialize():
-                    raise ValueError("Blob node specification has a different identity")
+            # Publish the identity only after close succeeds. A failed write must
+            # not leave a truncated nodespec that poisons the next retry.
+            specification = value / "nodespec.json"
+            if not specification.exists():
+                pending = value / f".nodespec.{uuid4().hex}.tmp"
+                try:
+                    with pending.open("x") as stream:
+                        stream.write(node.model_dump_json())
+                    try:
+                        os.link(pending, specification)
+                    except FileExistsError:
+                        pass  # A concurrent publisher won; validate its identity below.
+                finally:
+                    pending.unlink(missing_ok=True)
+            existing = Node.model_validate_json(specification.read_text())
+            if existing.serialize() != node.serialize():
+                raise ValueError("Blob node specification has a different identity")
 
         row = dict(metadata) if metadata is not None else {}
         row.update({"_x_blob": os.path.relpath(value, self.root() / "blobs")})
@@ -458,7 +472,7 @@ class ObjectStore(ObjectReader):
                             continue
 
                 # Keep the same events across retries, including an ambiguous insert.
-                for attempt in range(3):
+                for attempt in range(_VALUE_ATTEMPTS):
                     try:
                         self._write_values(rows)
                         break
@@ -490,9 +504,20 @@ class ObjectStore(ObjectReader):
                                 )
                             )
                         )
-                        if not transient or attempt == 2:
+                        if not transient or attempt + 1 == _VALUE_ATTEMPTS:
                             raise
-                        sleep(0.25 * 2**attempt)
+                        delay = min(
+                            _VALUE_RETRY_DELAY_SECONDS * 2**attempt,
+                            _VALUE_RETRY_MAX_DELAY_SECONDS,
+                        )
+                        logger.warning(
+                            "STORE | scalar publication failed ({}); retrying in {} seconds ({}/{})",
+                            type(error).__name__,
+                            delay,
+                            attempt + 1,
+                            _VALUE_ATTEMPTS,
+                        )
+                        sleep(delay)
                 rows.clear()
                 deadline = monotonic() + _VALUE_FLUSH_SECONDS
                 if closing:
@@ -744,11 +769,35 @@ class RecordStore(ObjectStore):
             node, suffix, description, payload = record
             try:
                 encoded = serialization.to_bytes(jax.device_get(payload))
-                with self.blob(node, description) as directory:
-                    target = directory / f"{suffix}.msgpack"
-                    pending = directory / f".{target.name}.tmp"
-                    pending.write_bytes(encoded)
-                    pending.replace(target)
+                for attempt in range(_RECORD_ATTEMPTS):
+                    try:
+                        with self.blob(node, description) as directory:
+                            target = directory / f"{suffix}.msgpack"
+                            pending = directory / f".{target.name}.tmp"
+                            pending.write_bytes(encoded)
+                            pending.replace(target)
+                        break
+                    except OSError as error:
+                        if (
+                            error.errno
+                            not in {
+                                errno.EIO,
+                                errno.EINTR,
+                                errno.ESTALE,
+                                errno.ETIMEDOUT,
+                            }
+                            or attempt + 1 == _RECORD_ATTEMPTS
+                        ):
+                            raise
+                        delay = _RECORD_RETRY_DELAY_SECONDS * 2**attempt
+                        logger.warning(
+                            "STORE | record {} write failed; retrying in {} seconds ({}/{})",
+                            suffix,
+                            delay,
+                            attempt + 1,
+                            _RECORD_ATTEMPTS,
+                        )
+                        sleep(delay)
             except Exception as error:
                 if self._record_error is None:
                     self._record_error = error

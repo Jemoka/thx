@@ -72,6 +72,7 @@ class SelfAttention(Module):
     n_layers: int = field("architecture/n_layers", default=32)
     bias: bool = field("architecture/bias", default=True)
     dropout: float = field("architecture/dropout", default=0.0)
+    bidirectional: bool = field("architecture/bidirectional", default=False)
 
     n_head: int = field("architecture/n_head", default=16)
     block_size: int = field("architecture/block_size", default=512)
@@ -186,6 +187,11 @@ class SelfAttention(Module):
         )
 
         if is_initialized:
+            if self.bidirectional:
+                raise ValueError(
+                    "KV-cache decoding is incompatible with architecture.bidirectional; "
+                    "run the full sequence without a cache"
+                )
             # Decode step: k, v are (B, 1, H, D) — single new token
             cur_index = cache_index.value
             batch_dims = k.ndim - 3  # typically 1 (B)
@@ -266,6 +272,8 @@ class SelfAttention(Module):
                 mask = mask & pad[:, None, None, :]  # (B, 1, 1, T_kv)
             return mask
         if padding_mask is not None:
+            if self.bidirectional:
+                return padding_mask[:, None, None, :]
             # Combine causal mask with padding mask so future tokens AND
             # padding tokens are both blocked.
             causal = jnp.tril(jnp.ones((t, t), dtype=jnp.bool_))[
@@ -309,7 +317,7 @@ class SelfAttention(Module):
             y = jax.nn.dot_product_attention(q, k, v, bias=bias, implementation=backend)
         else:
             y = jax.nn.dot_product_attention(
-                q, k, v, is_causal=True, implementation=backend
+                q, k, v, is_causal=not self.bidirectional, implementation=backend
             )
 
         return y

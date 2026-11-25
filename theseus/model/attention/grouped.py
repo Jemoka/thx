@@ -276,6 +276,13 @@ class GroupedSelfAttention(SelfAttention):
         if padding_mask is not None and padding_mask.ndim == 4:
             return padding_mask
         sliding = kwargs.get("sliding", False)
+        if self.bidirectional:
+            if sliding and self.sliding_window > 0:
+                raise ValueError(
+                    "bidirectional sliding-window attention is not supported yet; "
+                    "set architecture.use_sliding_window=False"
+                )
+            return None if padding_mask is None else padding_mask[:, None, None, :]
         base = (
             sliding_window_mask(t, self.sliding_window)
             if sliding and self.sliding_window > 0

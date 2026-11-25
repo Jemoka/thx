@@ -189,7 +189,7 @@ def test_transient_writer_failure_retries_same_events(tmp_path, monkeypatch, flu
             sleep(0.01)
         assert waits.call_count == 1
     store.close()
-    assert waits.call_args_list == [((0.25,), {})]
+    assert waits.call_args_list == [((5,), {})]
     reader = ObjectReader.local(tmp_path)
     try:
         rows = reader._query_arrow(f"SELECT * FROM {reader._table}").to_pylist()
@@ -211,8 +211,8 @@ def test_transient_writer_failure_exhausts_bounded_retries(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="value writer failed") as raised:
         store.close()
     assert raised.value.__cause__ is failure
-    assert insert.call_count == 3
-    assert waits.call_args_list == [((0.25,), {}), ((0.5,), {})]
+    assert insert.call_count == 6
+    assert [call.args[0] for call in waits.call_args_list] == [5, 10, 20, 40, 60]
     assert store._client is None
     assert store._file_lock is None
 

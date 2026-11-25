@@ -158,6 +158,11 @@ class SelfAttention(Module):
         """
         if not self.is_mutable_collection("cache"):
             return k, v, None
+        if self.bidirectional and not self.is_initializing():
+            raise ValueError(
+                "KV-cache decoding is incompatible with architecture.bidirectional; "
+                "run the full sequence without a cache"
+            )
 
         # Check BEFORE creating variables: True only when cache was passed
         # in (decode step), False when cache is freshly initialized (prefill).
@@ -187,11 +192,6 @@ class SelfAttention(Module):
         )
 
         if is_initialized:
-            if self.bidirectional:
-                raise ValueError(
-                    "KV-cache decoding is incompatible with architecture.bidirectional; "
-                    "run the full sequence without a cache"
-                )
             # Decode step: k, v are (B, 1, H, D) — single new token
             cur_index = cache_index.value
             batch_dims = k.ndim - 3  # typically 1 (B)

@@ -49,11 +49,10 @@ def test_last_token_reaches_earlier_positions_only_when_bidirectional(model, bid
 
 
 @pytest.mark.parametrize('model', MODELS)
-def test_bidirectional_refuses_cached_decode(model):
-    tokens = jax.random.randint(jax.random.key(0), (1, 5), 0, 128)
+def test_bidirectional_refuses_cache_before_allocating(model):
+    tokens = jax.random.randint(jax.random.key(0), (1, 4), 0, 128)
     with configuration(tiny_config(model, True)):
         net = configure(model)
         params = net.init(jax.random.key(1), tokens, deterministic=True)['params']
-        _, cache = net.apply({'params': params}, tokens[:, :4], deterministic=True, mutable=['cache'])
         with pytest.raises(ValueError, match='(?i)bidirectional'):
-            net.apply({'params': params, **cache}, tokens[:, 4:], deterministic=True, mutable=['cache'])
+            net.apply({'params': params}, tokens, deterministic=True, mutable=['cache'])

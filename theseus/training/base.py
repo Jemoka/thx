@@ -657,6 +657,47 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         return logits, loss, meta
 
     @classmethod
+    def compute_gradients(
+        cls,
+        state: train_state.TrainState,
+        params: PyTree[jax.Array],
+        batch: PyTree[jax.Array],  # (B, T) each
+        key: jax.Array,
+        accumulate_steps: int,
+        *,
+        sharding: ParameterShardingContext,
+        activation_checkpointing: bool = False,
+    ) -> Tuple[jax.Array, PyTree[jax.Array], Any]:
+        """Backprop one micro-batch, returning (loss, grads, meta) scaled by 1/S.
+
+        Override to compute gradients another way, train_step accumulates them.
+        """
+        payload = batch
+
+        @partial(jax.checkpoint, policy=None if activation_checkpointing else lambda op, *_, **__: op.name not in {"sharding_constraint", "convert_element_type", "reshape", "transpose"})  # fmt: skip
+        def loss_fn(params: PyTree[jax.Array]) -> Tuple[jax.Array, Any]:
+            with (
+                jax.named_scope("forward"),
+                jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh),
+                flax.linen.logical_axis_rules(sharding.parameter_fwdbwd_mapping),
+            ):
+                logits, loss, meta = cls.forward(
+                    state,
+                    params,
+                    payload,
+                    key=key,
+                    deterministic=False,
+                )
+            return loss / accumulate_steps, meta
+
+        with jax.named_scope("forward_backward"):
+            (loss, meta), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+                params
+            )  # loss: scalar, grads: PyTree
+
+        return loss, grads, meta
+
+    @classmethod
     @jax.named_call
     def train_step(
         cls,
@@ -694,38 +735,6 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             compute_params, parameter_storage_sharding
         )
 
-        def train_eval(
-            state: train_state.TrainState,
-            params: PyTree[jax.Array],
-            batch: PyTree[jax.Array],  # (B, T) each
-            key: jax.Array,
-            accumulate_steps: int,
-        ) -> Tuple[jax.Array, PyTree[jax.Array], Any]:
-            payload = batch
-
-            @partial(jax.checkpoint, policy=None if activation_checkpointing else lambda op, *_, **__: op.name not in {"sharding_constraint", "convert_element_type", "reshape", "transpose"})  # fmt: skip
-            def loss_fn(params: PyTree[jax.Array]) -> Tuple[jax.Array, Any]:
-                with (
-                    jax.named_scope("forward"),
-                    jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh),
-                    flax.linen.logical_axis_rules(sharding.parameter_fwdbwd_mapping),
-                ):
-                    logits, loss, meta = cls.forward(
-                        state,
-                        params,
-                        payload,
-                        key=key,
-                        deterministic=False,
-                    )
-                return loss / accumulate_steps, meta
-
-            with jax.named_scope("forward_backward"):
-                (loss, meta), grads = jax.value_and_grad(loss_fn, has_aux=True)(
-                    params
-                )  # loss: scalar, grads: PyTree
-
-            return loss, grads, meta
-
         def reduce(
             carry: Tuple[PyTree[jax.Array], jax.Array, jax.Array],
             batch_item: Any,  # PyTree with single batch (B, T)
@@ -738,8 +747,14 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     (grad, loss, key, params, batch_item)
                 )
             key, subkey = jax_random.split(key)
-            loss_single, grad_single, meta = train_eval(
-                state, params, batch_item, subkey, accumulate_steps
+            loss_single, grad_single, meta = cls.compute_gradients(
+                state,
+                params,
+                batch_item,
+                subkey,
+                accumulate_steps,
+                sharding=sharding,
+                activation_checkpointing=activation_checkpointing,
             )
             grad_single = jax.lax.with_sharding_constraint(  # type: ignore[no-untyped-call]
                 grad_single, parameter_storage_sharding

@@ -57,9 +57,15 @@ class TinyModel(Module):
 @pytest.fixture
 def trainer_factory():
     def create(
-        policy, optimizer="adamw", rows=8, columns=8, annotated=True, model=None
+        policy,
+        optimizer="adamw",
+        rows=8,
+        columns=8,
+        annotated=True,
+        model=None,
+        kind=BaseTrainer,
     ):
-        trainer = object.__new__(BaseTrainer)
+        trainer = object.__new__(kind)
         trainer.model = (
             model
             if model is not None
@@ -519,3 +525,25 @@ def test_gpt_embedding_storage_and_updates(trainer_factory, policy, activation_c
                 assert moment.sharding.spec == P(
                     Axis.BATCH if policy.zero else None, None
                 )
+
+
+class UnitGradients(BaseTrainer):
+    @classmethod
+    def compute_gradients(cls, state, params, batch, key, accumulate_steps, **kwargs):
+        grads = jax.tree.map(lambda p: jnp.ones_like(p) / accumulate_steps, params)
+        return jnp.zeros([]), grads, {}
+
+
+def test_compute_gradients_override_replaces_backprop(trainer_factory):
+    trainer = trainer_factory(ShardingPolicy(zero=False), "sgd", kind=UnitGradients)
+    before = jax.tree.map(np.asarray, trainer.state.params)
+    host = {
+        "x": np.arange(64, dtype=np.float32).reshape(2, 4, 8) / 64,
+        "y": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
+        "padding_mask": np.ones((2, 4, 8), dtype=np.int32),
+    }
+    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
+    step = trainer._make_train_step()
+    trainer.state, *_ = step(trainer.state, batch, jax.random.PRNGKey(9), 2)
+    # 2 micro-batches of 1/S unit grads sum to 1, so SGD moves each weight by -lr.
+    assert_values(trainer.state.params, jax.tree.map(lambda p: p - 0.001, before))

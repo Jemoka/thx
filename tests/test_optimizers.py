@@ -9,7 +9,7 @@ import pytest
 from theseus.config import build, configuration, field, configure
 from theseus.model.module import Module
 from theseus.training.base import BaseTrainer, BaseTrainerConfig
-from theseus.training.optimizers import AdamW, Muon, Optimizer
+from theseus.training.optimizers import AdamW, Muon, Optimizer, SGD, SGDConfig
 
 
 class OptimizerModel(Module):
@@ -126,3 +126,14 @@ def test_muon_factored_state_preserves_only_unreduced_axes(shape, annotated):
             strict=True,
         ):
             np.testing.assert_allclose(actual, target, rtol=1e-5, atol=1e-7)
+
+
+def test_sgd_applies_heavy_ball_momentum():
+    optimizer = SGD.optimizer(0.1, SGDConfig(momentum=0.5))
+    params = jnp.zeros(2)
+    state = optimizer.init(params)
+    # trace = g + 0.5 * trace, update = -lr * trace
+    for expected in (-0.1, -0.15, -0.175):
+        updates, state = optimizer.update(jnp.ones(2), state, params)
+        np.testing.assert_allclose(updates, [expected] * 2, rtol=1e-6)
+

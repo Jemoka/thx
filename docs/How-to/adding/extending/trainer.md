@@ -58,6 +58,7 @@ Override the smallest method that implements your change.
 |---|---|
 | [`batch(slice="train")`](#transform-a-batch) | Retrieve host-side batch data; base returns `x`, `y`, and `padding_mask` |
 | [`forward(state, params, batch, key=None, deterministic=False, intermediates=False)`](#extend-the-forward-pass) | Static method returning `(logits, loss, metadata)` |
+| `compute_gradients(state, params, batch, key, accumulate_steps, *, sharding, activation_checkpointing=False)` | Classmethod returning one micro-batch's `(loss, grads, metadata)`, scaled by 1/S. Base backprops through `forward()`, override it to estimate gradients another way |
 | [`train_step(...)`](#extend-step-metadata) / [`val_step(...)`](#extend-step-metadata) | Classmethods for changing update or validation computation; preserve the reference signatures |
 | [`trace(state, batch, key, *, sharding)`](#change-the-inspection-trace) | Classmethod defining the pure model call used by debugging and analysis |
 

@@ -112,7 +112,7 @@ Anyways so this means your mileage may vary with these features that we have. Bu
 
 ## About
 
-I am Jack who some people call [Houjun Liu](https://github.com/Jemoka). I'm here for comic relief and ultralazy BDFLing. theseus contains additional contributions from [Pratyusha Sharma](https://github.com/pratyushasharma), [Kaden Zheng](https://github.com/KadenZheng), and [Tianle Yu](https://github.com/yuxiaolejs) who are all wonderful. 
+I am Jack who some people call [Houjun Liu](https://github.com/Jemoka). I'm here for comic relief and ultralazy BDFLing. theseus contains additional contributions from [Pratyusha Sharma](https://github.com/pratyushasharma), [Kaden Zheng](https://github.com/KadenZheng), [Tianle Yu](https://github.com/yuxiaolejs), and [Tomas Salgado](https://github.com/tomas-salgado) who are all wonderful.
 
 Copyright (c) 2026 Houjun Liu under the MIT license. Documentation text is licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [about theseus](./about.md) for license information.
 

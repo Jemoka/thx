@@ -65,6 +65,7 @@ def migrate(root: Path, metadata: str, batch_size: int = 8192) -> int:
             pa.string(): "String",
         }
         types = dict(_METADATA_TYPES)
+        del types["_x_identity"]
         for field in dataset.schema:
             if field.type not in column_types:
                 raise TypeError(
@@ -99,12 +100,13 @@ def migrate(root: Path, metadata: str, batch_size: int = 8192) -> int:
         reader = ObjectReader.local(root, metadata=metadata)
         client = reader._client
         assert client is not None
-        staging = f"{reader._table}_migration_{uuid4().hex}"
+        destination = f"values_{reader._identity}"
+        staging = f"{destination}_migration_{uuid4().hex}"
         published = False
         try:
-            if client.command(f"EXISTS TABLE {reader._table}"):
+            if client.command(f"EXISTS TABLE {destination}"):
                 raise ValueError(
-                    f"destination table {reader._table} already exists; use a new database"
+                    f"destination table {destination} already exists; use a new database"
                 )
             columns = ", ".join(
                 f"{QueryBuilder._identifier(name)} Nullable({kind})"
@@ -112,7 +114,7 @@ def migrate(root: Path, metadata: str, batch_size: int = 8192) -> int:
             )
             settings = {"max_query_size": max(262144, len(columns.encode()) * 2 + 4096)}
             console.print(f"Staging table: {staging}", soft_wrap=True)
-            console.print(f"Destination table: {reader._table}", soft_wrap=True)
+            console.print(f"Destination table: {destination}", soft_wrap=True)
             client.command(
                 f"CREATE TABLE {staging} ({columns}) ENGINE = MergeTree ORDER BY "
                 "(ifNull(_x_name, ''), ifNull(_x_nonce, ''), ifNull(_x_seq, 0))",
@@ -138,7 +140,7 @@ def migrate(root: Path, metadata: str, batch_size: int = 8192) -> int:
                     f"row count mismatch: source={total}, copied={copied}, stored={stored}"
                 )
             # A single rename refuses a destination created by another writer.
-            client.command(f"RENAME TABLE {staging} TO {reader._table}")
+            client.command(f"RENAME TABLE {staging} TO {destination}")
             published = True
             progress.update(task, description="Migration complete")
         finally:

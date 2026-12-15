@@ -29,6 +29,7 @@ class Lineage:
         try:
             finished = bool(
                 store.query()
+                .local()
                 .execution(self.execution_id)
                 .tag(tag)
                 .finished()
@@ -37,6 +38,7 @@ class Lineage:
             )
             checkpoints = (
                 store.query()
+                .local()
                 .execution(self.execution_id)
                 .tag(tag)
                 .checkpoint()
@@ -61,6 +63,7 @@ class Lineage:
                     )
                 matches = (
                     store.query()
+                    .local()
                     .execution(self.execution_id)
                     .tag(previous_tag)
                     .checkpoint()
@@ -70,7 +73,7 @@ class Lineage:
             elif base is None:
                 return None
             else:
-                matches = store.query(base).checkpoint().all()
+                matches = store.query(base).local().checkpoint().all()
         finally:
             store.close()
         return matches[0] if matches else None

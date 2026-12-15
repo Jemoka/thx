@@ -225,8 +225,7 @@ class BasicJob(_BaseJob, Generic[C]):
                 f"JOB {self.spec.name} | restoring state baseof={self.base.serialize()}"
             )
             # restore the state
-            values = self.store.query().node(self.base).select()
-            self.state_restore(values[0] if values else {})
+            self.state_restore(self.store.query().get(self.base))
             if not resume:
                 # construct the next node from the DAG
                 # which is a CHILD of the node from which its restored
@@ -597,8 +596,7 @@ class RestoreableJob(CheckpointedJob[C], Generic[C]):
         """Return the concrete job and configuration recorded for a node."""
         store = ObjectStore(spec.hardware)
         try:
-            values = store.query().node(node).select(raw=True)
-            state = values[0] if values else {}
+            state = store.query().get(node, raw=True)
         finally:
             store.close()
 

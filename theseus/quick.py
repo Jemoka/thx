@@ -389,11 +389,11 @@ class QuickQuery(QueryBuilder):
     def _select(self, resume: bool) -> QuickJob:
         if self.quick_job._instance is not None:
             raise RuntimeError("Select a base before creating the job.")
-        nodes = self.all()
+        nodes = self.local().all()
         if not nodes:
             raise LookupError("No nodes matched the quick job query.")
         node = nodes[-1]
-        values = self.store.query().node(node).select(keys=["blob"])
+        values = self.store.query().local().node(node).select(keys=["blob"])
         blob = values[0].get("blob") if values else None
         if not isinstance(blob, Path) or not (blob / "config.yaml").is_file():
             raise ValueError(f"No saved configuration for node={node.serialize()}")

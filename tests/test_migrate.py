@@ -13,7 +13,7 @@ pytest.importorskip("deltalake")
 from deltalake import DeltaTable, write_deltalake
 
 from theseus.base import Node
-from theseus.store import ObjectReader, RecordStore, _METADATA_TYPES
+from theseus.store import ObjectReader, RecordStore, _METADATA_TYPES, _METADATA_TABLE
 from tests.test_store_clickhouse import clickhouse_server
 
 ARROW_TYPES = {"Bool": pa.bool_(), "Int64": pa.int64(), "Float64": pa.float64(), "String": pa.string()}
@@ -47,7 +47,7 @@ def legacy(tmp_path):
             "count": 2**53 + 1, "label`雪": "a'b\\c", "flag": True,
             "all_null": None,
         })
-    schema = pa.schema({name: ARROW_TYPES[kind] for name, kind in _METADATA_TYPES.items()} | {
+    schema = pa.schema({name: ARROW_TYPES[kind] for name, kind in _METADATA_TYPES.items() if name != "_x_identity"} | {
         "loss": pa.float64(), "count": pa.int64(), "label`雪": pa.string(),
         "flag": pa.bool_(), "all_null": pa.string(),
     })
@@ -78,17 +78,22 @@ def test_executable_migrates_exact_events_and_records(legacy, tmp_path, request,
     expected = sorted(DeltaTable(root / "objects" / "values").to_pyarrow_table().to_pylist(), key=lambda row: row["_x_event"])
     reader = ObjectReader.local(root, metadata=metadata)
     try:
-        assert reader._table == f"values_{identity}"
-        actual = reader._query_arrow(f"SELECT * FROM {reader._table} ORDER BY _x_event").to_pylist()
+        table = f"values_{identity}"
+        actual = reader._query_arrow(f"SELECT * FROM {table} ORDER BY _x_event").to_pylist()
         assert actual == expected
-        assert reader.query().node(parent).select(keys=["loss"] ) == [{"loss": 2.0}]
-        assert reader.parents(child) == [parent]
-        assert reader.query().execution("execution").finished().checkpoint().all() == [parent, Node.deserialize(child.serialize())]
-        assert reader._client.query("SHOW TABLES").result_rows == [(reader._table,)]
+        assert reader._client.query("SHOW TABLES").result_rows == [(table,)]
     finally:
         reader.close()
+    upgrade = MIGRATE.with_name("values_migrate_v2_to_v3.py")
+    result = subprocess.run([str(upgrade), str(root), metadata], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
     records = RecordStore.local(root, metadata=metadata)
     try:
+        rows = records._query_arrow(f"SELECT * FROM `{_METADATA_TABLE}` ORDER BY _x_event").to_pylist()
+        assert rows == [row | {"_x_identity": identity} for row in expected]
+        assert records.query().node(parent).select(keys=["loss"]) == [{"loss": 2.0}]
+        assert records.parents(child) == [parent]
+        assert records.query().execution("execution").finished().checkpoint().all() == [parent, Node.deserialize(child.serialize())]
         assert records.get_record(parent)["payload"] == [{"sample": 7}]
         assert records.get_record(parent)["blob"] == blob
     finally:
@@ -142,7 +147,7 @@ def test_failed_import_retains_staging(legacy, tmp_path, monkeypatch, capsys, fa
         tables = reader._client.query("SHOW TABLES").result_rows
         assert len(tables) == 1
         staging = tables[0][0]
-        assert staging.startswith(f"{reader._table}_migration_")
+        assert staging.startswith(f"values_{reader._identity}_migration_")
         expected_count = 4 if failure == "verification" else 1
         assert reader._client.command(f"SELECT count() FROM {staging}") == expected_count
         output = capsys.readouterr().out
@@ -154,7 +159,7 @@ def test_failed_import_retains_staging(legacy, tmp_path, monkeypatch, capsys, fa
     reader = ObjectReader.local(root, metadata=metadata)
     try:
         assert reader._client.command(f"SELECT count() FROM {staging}") == expected_count
-        assert reader._client.command(f"SELECT count() FROM {reader._table}") == 4
+        assert reader._client.command(f"SELECT count() FROM values_{reader._identity}") == 4
     finally:
         reader.close()
 
@@ -171,7 +176,7 @@ def test_missing_source_does_not_create_identity_or_destination(tmp_path):
 def test_empty_snapshot_preserves_declared_schema(tmp_path):
     root = tmp_path / "empty"
     values = root / "objects" / "values"
-    schema = pa.schema({name: ARROW_TYPES[kind] for name, kind in _METADATA_TYPES.items()} | {"unused_metric": pa.float64()})
+    schema = pa.schema({name: ARROW_TYPES[kind] for name, kind in _METADATA_TYPES.items() if name != "_x_identity"} | {"unused_metric": pa.float64()})
     write_deltalake(values, pa.Table.from_pylist([], schema=schema))
     metadata = str(tmp_path / "empty.chdb")
     migration = runpy.run_path(str(MIGRATE))
@@ -179,7 +184,8 @@ def test_empty_snapshot_preserves_declared_schema(tmp_path):
     reader = ObjectReader.local(root, metadata=metadata)
     try:
         assert reader.query().all() == []
-        assert reader._schema()["unused_metric"] == "Float64"
+        columns = reader._client.query(f"DESCRIBE TABLE values_{reader._identity}").result_rows
+        assert {name: kind for name, kind, *_ in columns}["unused_metric"] == "Nullable(Float64)"
     finally:
         reader.close()
 
@@ -196,7 +202,7 @@ def test_publish_refuses_concurrently_created_destination(legacy, clickhouse_ser
         def race(sql, *args, **kwargs):
             if sql.startswith("RENAME TABLE"):
                 staging = sql.split()[2]
-                command(f"CREATE TABLE {self._table} AS {staging}")
+                command(f"CREATE TABLE values_{self._identity} AS {staging}")
             return command(sql, *args, **kwargs)
 
         monkeypatch.setattr(self._client, "command", race)
@@ -208,8 +214,8 @@ def test_publish_refuses_concurrently_created_destination(legacy, clickhouse_ser
     reader = ObjectReader.local(root, metadata=clickhouse_server)
     try:
         tables = [row[0] for row in reader._client.query("SHOW TABLES").result_rows]
-        assert reader._table in tables
-        staging = [table for table in tables if table.startswith(f"{reader._table}_migration_")]
+        assert f"values_{reader._identity}" in tables
+        staging = [table for table in tables if table.startswith(f"values_{reader._identity}_migration_")]
         assert len(staging) == 1
         assert reader._client.command(f"SELECT count() FROM {staging[0]}") == 4
         assert reader.query().all() == []

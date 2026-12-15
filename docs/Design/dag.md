@@ -126,7 +126,7 @@ With the default cluster directories, files live under the root:
 
 ```text
 <root>/
-    .id                         # stable UUID identifying this root's table
+    .id                         # stable UUID identifying this backing store
     objects/
         blobs/
             <serialized-node>/
@@ -139,17 +139,24 @@ With the default cluster directories, files live under the root:
 ```
 
 Scalar metadata lives in a persistent ClickHouse `MergeTree` table named
-`values_<root-id>`. Each root gets its own table in the configured database,
-including when several roots use the same server. `ObjectStore` creates `.id`
+`thx-metadata-v3`. Roots sharing a database share this table and its column
+types. Each event stores the root UUID in `_x_identity`. `ObjectStore` creates `.id`
 atomically if absent; `ObjectReader` requires it to exist. Preserve `.id` when
-moving a root: it is the link to its metadata.
+moving a root so it stays linked to its metadata.
+
+Constructing an `ObjectStore` or `RecordStore` registers the UUID and absolute
+cluster root path in `thx-identities-v0`. Anyone with read access to that table
+can see those paths. A blob ownership error includes the last path registered
+for the expected UUID when available. The path is a hint only. Readers never
+register paths or open a foreign root automatically. Migrated roots have no
+path hint until a writer opens them.
 
 `Cluster.metadata` selects a persistent chDB directory or an HTTP(S) ClickHouse
 connection string. Omission selects `<root>/objects/values/v2`, under the object directory.
 Embedded connections hold an exclusive filesystem lock until close and fail
 immediately if another connection owns the directory. Concurrent processes,
 including distributed jobs, need a ClickHouse server. In a server URL,
-`/theseus` selects the database; the root ID selects the table within it.
+`/theseus` selects the database.
 
 The blob contents depend on what was saved; not every node has a blob or a
 checkpoint. `_x_blob` stores a relative path under `objects/blobs`, which readers
@@ -195,9 +202,9 @@ single transaction covering a checkpoint and its scalar markers.
 
 ## ClickHouse stores and queries the rows
 
-Both embedded chDB and remote ClickHouse query the root's persistent table and
+Both embedded chDB and remote ClickHouse query the shared metadata table and
 return Arrow tables. Queries read its declared schema and group by
-`(_x_name, _x_nonce, _x_seq)`. For every requested field, an `argMaxIf` aggregate
+`(_x_identity, _x_name, _x_nonce, _x_seq)`. For every requested field, an `argMaxIf` aggregate
 chooses the highest-priority non-null value. Nonconflicting fields accumulate;
 a later sparse record does not erase keys it omits.
 
@@ -244,6 +251,17 @@ schema so newly added columns remain visible.
 `finished()` checks completion across the identity/execution/tag scope, before
 value and checkpoint filters. The completion marker can belong to another node
 in that scope.
+
+Queries span all roots by default. Use `.local()` to restrict results to the
+executing reader’s root, including in serialized queries. Node serialization
+does not include the root. Use `.select(raw=True, keys=["_x_identity"])` to
+distinguish identical nodes across roots. For a single result, `.get(node)`
+prefers the current root and falls back to a matching foreign row. Use
+`.local().get(node)` to return an empty dictionary when no local row matches.
+`.node(node).select()` still returns all matching rows. Selecting a foreign blob raises a
+backing store error, including when requesting all fields. Select just the
+scalar keys to inspect remote metrics. Quick branch and resume, execution
+lineage, parent lookup and the interactive run browser stay local.
 
 `.all()` returns node identities. `.select()` returns folded values;
 `.select(return_nodes=True)` pairs each row with its identity. `keys=[...]` limits

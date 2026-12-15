@@ -6,7 +6,7 @@ from theseus.cli.app import app as clix_app
 import theseus.cli.ui as ui_module
 from theseus.cli.interface.driver import TheseusInterface
 from theseus.cli.interface.data import RunData, RunKey
-from theseus.store import ObjectReader, ObjectStore
+from theseus.store import ObjectReader, ObjectStore, _METADATA_TABLE
 from tests.test_store_clickhouse import clickhouse_server
 
 
@@ -71,7 +71,7 @@ def test_ui_reads_committed_store_updates(tmp_path, clickhouse_server) -> None:
     assert data.rows[0][1]["blob"] == blob
 
     writer.start()
-    writer._client.command(f"TRUNCATE TABLE {writer._table}")
+    writer._client.command(f"TRUNCATE TABLE `{_METADATA_TABLE}`")
     writer.close()
     runs, snapshots = interface.read_data()
     assert runs == {}

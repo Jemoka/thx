@@ -471,3 +471,44 @@ def test_live_node_ticks_do_not_relabel_queued_writes(hardware, monkeypatch):
     store.start()
     assert store.query().node(original).select()[0]["loss"] == 1.0
     assert store.query().node(node).select() == []
+
+
+def test_get_record_reads_once_and_checks_blob_ownership(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    metadata = str(tmp_path / "shared.chdb")
+    first = RecordStore.local(tmp_path, metadata=metadata)
+    node = Node(name="record")
+    first.artifact(node, "sample", {}, {"sample": 7})
+    scalar = node.next()
+    first.value(scalar, {"score": 1})
+    first.value(scalar, {"loss": 2})
+    collision = scalar.next()
+    first.artifact(collision, "sample", {}, {"sample": 8})
+    first.close()
+
+    other = tmp_path / "other"
+    other.mkdir()
+    second = RecordStore.local(other, metadata=metadata)
+    second.artifact(collision, "sample", {}, {"sample": 9})
+    second.close()
+    second.start()
+    requests = Mock(wraps=second._query_arrow)
+    monkeypatch.setattr(second, "_query_arrow", requests)
+    try:
+        with pytest.raises(ValueError, match=f"backing store {first._identity}") as error:
+            second.get_record(node)
+        assert f"Last known root: {tmp_path}" in str(error.value)
+        assert requests.call_count == 3  # schema, folded read, diagnostic path lookup
+        requests.reset_mock()
+        assert second.get_record(scalar) == {"score": 1, "loss": 2}
+        assert requests.call_count == 2
+        requests.reset_mock()
+        assert second.get_record(collision)["payload"] == [{"sample": 9}]
+        assert requests.call_count == 2
+        requests.reset_mock()
+        assert second.get_record(collision.next()) == {}
+        assert requests.call_count == 2
+        assert second.query().local().get(scalar) == {}
+    finally:
+        second.close()

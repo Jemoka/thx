@@ -142,8 +142,10 @@ class TheseusInterface:
         self,
     ) -> tuple[dict[tuple[str, str], int], list[tuple[RunData, RunSnapshot]]]:
         runs: dict[tuple[str, str], int] = {}
-        for node, values in self.reader.query().select(
-            return_nodes=True, raw=True, keys=["_x_write"]
+        for node, values in (
+            self.reader.query()
+            .local()
+            .select(return_nodes=True, raw=True, keys=["_x_write"])
         ):
             modified = values.get("_x_write")
             if isinstance(modified, (float, int, str)):

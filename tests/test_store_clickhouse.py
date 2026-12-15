@@ -10,7 +10,7 @@ from clickhouse_connect.driver.exceptions import OperationalError
 import pytest
 import theseus.store as store_module
 from theseus.base import Node
-from theseus.store import ObjectReader, ObjectStore
+from theseus.store import ObjectReader, ObjectStore, _METADATA_TABLE
 from tests.test_store import metadata_home
 
 
@@ -74,7 +74,7 @@ def test_sparse_columns_nulls_and_initial_common_types(tmp_path):
     store.close()
     store.start()
     rows = sorted(
-        store._query_arrow(f"SELECT * FROM {store._table}").to_pylist(),
+        store._query_arrow(f"SELECT * FROM `{_METADATA_TABLE}`").to_pylist(),
         key=lambda r: r["_x_seq"],
     )
     assert [r["number"] for r in rows] == [1.0, 1.5, None]
@@ -192,7 +192,7 @@ def test_transient_writer_failure_retries_same_events(tmp_path, monkeypatch, flu
     assert waits.call_args_list == [((5,), {})]
     reader = ObjectReader.local(tmp_path)
     try:
-        rows = reader._query_arrow(f"SELECT * FROM {reader._table}").to_pylist()
+        rows = reader._query_arrow(f"SELECT * FROM `{_METADATA_TABLE}`").to_pylist()
         assert len(rows) == (2 if phase == "acknowledgement" else 1)
         assert all(row == rows[0] for row in rows)
         assert reader.query().node(node).select() == [{"value": 7}]
@@ -309,7 +309,8 @@ def test_root_identity_is_stable_and_namespaces_are_isolated(tmp_path):
     UUID(identity.decode())
     assert not list(first_root.glob(".id.*"))
     second = ObjectStore.local(second_root)
-    assert second._table != first._table
+    assert second._client.command("EXISTS TABLE `thx-metadata-v3`")
+    assert second._identity != first._identity
     assert second.query().all() == []
     second.value(node, {"value": 2})
     second.close()
@@ -440,7 +441,7 @@ def test_server_concurrent_creators_share_identity_and_publish(tmp_path, monkeyp
     monkeypatch.setattr(store_module.os, "link", publish_identity)
     with ThreadPoolExecutor(max_workers=4) as workers:
         stores = list(workers.map(lambda _: ObjectStore(hardware), range(4)))
-        assert len({store._table for store in stores}) == 1
+        assert len({store._identity for store in stores}) == 1
         for index, store in enumerate(stores):
             store.value(Node(name=f"writer-{index}"), {"shared": index, f"new-{index}": float(index)})
         list(workers.map(lambda store: store.close(), stores))

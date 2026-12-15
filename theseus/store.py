@@ -30,7 +30,7 @@ from typing import (
     cast,
     overload,
 )
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 from uuid import UUID, uuid4
 from urllib.parse import unquote, urlsplit
 
@@ -59,6 +59,7 @@ _METADATA_TYPES: dict[str, str] = {
     "_x_execution": "String",
     "_x_event": "String",
     "_x_finished": "Bool",
+    "_x_identity": "String",
     "_x_job": "String",
     "_x_name": "String",
     "_x_nonce": "String",
@@ -70,6 +71,10 @@ _METADATA_TYPES: dict[str, str] = {
     "_x_timestamp": "Int64",
     "_x_write": "Int64",
 }
+
+_METADATA_TABLE = "thx-metadata-v3"
+_IDENTITIES_TABLE = "thx-identities-v0"
+_NODE_KEY = "ifNull(_x_identity, ''), ifNull(_x_name, ''), ifNull(_x_nonce, ''), ifNull(_x_seq, 0)"
 
 ValueRow = dict[str, float | int | str | bool | Path | None]
 
@@ -86,6 +91,7 @@ class SerializedQuery(TypedDict):
     execution: str | None
     finished: bool | None
     latest: bool
+    local: NotRequired[bool]
     sorting: tuple[str, bool] | None
     tag: str | None
 
@@ -95,14 +101,13 @@ class ObjectReader:
 
     ``Cluster.metadata`` is a persistent chDB directory/URI or an HTTP(S)
     ClickHouse DSN. Omission selects ``objects/values/v2`` under the cluster root. ``ROOT/.id`` identifies
-    the metadata table and must already exist when opening a reader. Embedded
+    the backing store and must already exist when opening a reader. Embedded
     connections hold an exclusive filesystem lock until close; use a server for
     concurrent processes.
     """
 
     def __init__(self, cluster: Cluster):
-        identity = UUID((cluster.root_dir / ".id").read_text().strip())
-        self._table = f"values_{identity.hex}"
+        self._identity = UUID((cluster.root_dir / ".id").read_text().strip()).hex
         self._object_dir = cluster.objects_dir
         self._metadata = cluster.metadata or str(self._object_dir / "values" / "v2")
         self._connection_lock = RLock()
@@ -189,13 +194,13 @@ class ObjectReader:
                 for row in self._query_arrow(
                     "SELECT name, type FROM system.columns "
                     "WHERE database = currentDatabase() AND table = {table:String}",
-                    params={"table": self._table},
+                    params={"table": _METADATA_TABLE},
                 ).to_pylist()
             }
 
     def _snapshot(self) -> tuple[str, set[str]] | None:
         columns = set(self._schema())
-        return (self._table, columns) if columns else None
+        return (f"`{_METADATA_TABLE}`", columns) if columns else None
 
     def _query_arrow(self, sql: str, params: dict[str, Any] | None = None) -> pa.Table:
         with self._connection_lock:
@@ -223,7 +228,7 @@ class ObjectReader:
             SELECT DISTINCT
                 _x_parent AS parent
             FROM {source}
-            WHERE _x_name = base64Decode('{name}')
+            WHERE _x_identity = '{self._identity}' AND _x_name = base64Decode('{name}')
                 AND _x_nonce = base64Decode('{nonce}')
                 AND _x_seq = {node.seq}
             ORDER BY parent
@@ -277,6 +282,22 @@ class ObjectStore(ObjectReader):
                 finally:
                     os.close(directory)
         super().__init__(cluster)
+        assert self._client is not None
+        try:
+            self._client.command(
+                f"CREATE TABLE IF NOT EXISTS `{_IDENTITIES_TABLE}` "
+                "(id String, root_dir String) ENGINE = ReplacingMergeTree ORDER BY id"
+            )
+            self._client.insert(
+                _IDENTITIES_TABLE,
+                [[self._identity, str(cluster.root_dir.absolute())]],
+                column_names=["id", "root_dir"],
+                column_type_names=["String", "String"],
+                settings={"async_insert": 0},
+            )
+        except Exception:
+            super().close()
+            raise
         self.execution_id = execution_id
         self.tag = tag
         self.buffer: Queue[ValueRow | None] = Queue()
@@ -402,6 +423,7 @@ class ObjectStore(ObjectReader):
             row: ValueRow = dict(kv)
             row.update(
                 {
+                    "_x_identity": self._identity,
                     "_x_name": node.name,
                     "_x_nonce": node.nonce,
                     "_x_prc_idx": jax.process_index(),
@@ -430,9 +452,8 @@ class ObjectStore(ObjectReader):
             )
             try:
                 self._client.command(
-                    f"CREATE TABLE IF NOT EXISTS {self._table} ({columns}) "
-                    "ENGINE = MergeTree ORDER BY "
-                    "(ifNull(_x_name, ''), ifNull(_x_nonce, ''), ifNull(_x_seq, 0))"
+                    f"CREATE TABLE IF NOT EXISTS `{_METADATA_TABLE}` ({columns}) "
+                    f"ENGINE = MergeTree ORDER BY ({_NODE_KEY})"
                 )
             except Exception:
                 super().close()
@@ -606,7 +627,7 @@ class ObjectStore(ObjectReader):
             ]
             if additions:
                 self._client.command(
-                    f"ALTER TABLE {self._table} {', '.join(additions)}",
+                    f"ALTER TABLE `{_METADATA_TABLE}` {', '.join(additions)}",
                     settings={
                         "max_query_size": max(
                             262144,
@@ -626,7 +647,7 @@ class ObjectStore(ObjectReader):
                             f"column {name!r} has fixed type {schema[name]}, got {kind}"
                         )
             self._client.insert(
-                self._table,
+                _METADATA_TABLE,
                 data,
                 column_names=list(columns),
                 column_type_names=[f"Nullable({kind})" for kind in columns.values()],
@@ -709,8 +730,7 @@ class RecordStore(ObjectStore):
             Folded metadata with decoded MessagePack records added as ``payload``.
             The original blob path remains available as ``blob``.
         """
-        values = self.query().node(node).select()
-        return values[0] if values else {}
+        return self.query().get(node)
 
     def artifact(
         self,
@@ -872,8 +892,14 @@ class QueryBuilder:
             self._execution = serialized["execution"]
             self._finished = serialized["finished"]
             self._latest = serialized["latest"]
+            self._local = serialized.get("local", False)
             self._sorting = serialized["sorting"]
             self._tag = serialized["tag"]
+
+    def local(self) -> Self:
+        """Restrict results to the backing store of the executing reader."""
+        self._local = True
+        return self
 
     def node(self, node: Node | str) -> Self:
         """Restrict the query to a serialized node identity.
@@ -1076,6 +1102,18 @@ class QueryBuilder:
         self._sorting = (key, ascending)
         return self
 
+    def get(self, node: Node | str, *, raw: bool = False) -> ValueRow:
+        """Return one matching node, preferring this backing store, or {}.
+
+        Foreign scalar values are readable. Selecting a foreign blob raises
+        the same ownership error as select(). Use local().get(node) to
+        exclude foreign rows entirely.
+        """
+        self.node(node)
+        self._prefer_local = True
+        rows = self.select(raw=raw)
+        return rows[0] if rows else {}
+
     def all(self) -> list[Node]:
         """Return all matching node identities and clear the query.
 
@@ -1154,7 +1192,28 @@ class QueryBuilder:
                 for key, value in row.items()
                 if value is not None and (raw or not key.startswith("_x_"))
             }
+            if raw and keys is not None and "_x_identity" not in keys:
+                values.pop("_x_identity", None)
             if blob is not None:
+                if row["_x_identity"] != self.store._identity:
+                    # Migrated roots have no registered path until a writer opens them.
+                    try:
+                        paths = self.store._query_arrow(
+                            f"SELECT root_dir FROM `{_IDENTITIES_TABLE}` FINAL "
+                            "WHERE id = {id:String}",
+                            params={"id": row["_x_identity"]},
+                        )
+                        path = paths["root_dir"][0].as_py() if paths.num_rows else None
+                    except Exception:
+                        # An unavailable registry must never mask the ownership error.
+                        path = None
+                    hint = f" Last known root: {path}" if path else ""
+                    raise ValueError(
+                        f"Cannot resolve blob for node={node.serialize()}. "
+                        f"Expected backing store {row['_x_identity']}, "
+                        f"but the current store is {self.store._identity}. "
+                        f"Open the matching store or restrict the query with .local().{hint}"
+                    )
                 values["blob"] = self.store.root() / "blobs" / blob
             result.append((node, values))
         if return_nodes:
@@ -1173,6 +1232,8 @@ class QueryBuilder:
         self._execution = None
         self._finished = None
         self._latest = False
+        self._local = False
+        self._prefer_local = False
         self._sorting = None
         self._tag = None
 
@@ -1206,6 +1267,8 @@ class QueryBuilder:
             return None
 
         filters = list(self._filters)
+        if self._local:
+            filters.append(f"_x_identity = {self._parameter(self.store._identity)}")
         if self._execution is not None:
             filters.append(f"_x_execution = {self._parameter(self._execution)}")
         if self._tag is not None:
@@ -1216,12 +1279,15 @@ class QueryBuilder:
                     return None
             else:
                 finished = self._select_sql(
-                    source, ["countIf(_x_finished = true) > 0"], filters, grouped=False
+                    source,
+                    ["_x_identity"],
+                    [*filters, "_x_finished = true"],
+                    grouped=False,
                 )
-                filters.append(f"({finished}) = {int(self._finished)}")
+                membership = "IN" if self._finished else "NOT IN"
+                filters.append(f"_x_identity {membership} ({finished})")
 
         scope = list(filters)
-        identity = "ifNull(_x_name, ''), ifNull(_x_nonce, ''), ifNull(_x_seq, 0)"
         # Find candidate identities from sparse events, then retain every scoped
         # event for those identities. HAVING still decides the resolved result.
         candidate = None
@@ -1241,9 +1307,9 @@ class QueryBuilder:
             )
         if candidate:
             candidates = self._select_sql(
-                source, [identity], [*filters, candidate], grouped=False
+                source, [_NODE_KEY], [*filters, candidate], grouped=False
             )
-            filters.append(f"({identity}) IN ({candidates})")
+            filters.append(f"({_NODE_KEY}) IN ({candidates})")
 
         priority = "tuple(-__x_prc_idx, __x_write, __x_event)"
         having: list[str] = []
@@ -1273,7 +1339,7 @@ class QueryBuilder:
         elif self._sorting is not None and self._sorting[0] == "_x_lineage_write":
             lineage_write = "max(max(__x_write))"
             order_sql = (
-                f"{lineage_write} OVER (PARTITION BY _x_name, _x_nonce), "
+                f"{lineage_write} OVER (PARTITION BY _x_identity, _x_name, _x_nonce), "
                 "_x_seq, _x_name, _x_nonce"
             )
         elif self._sorting is not None and self._sorting[0] in {
@@ -1294,7 +1360,12 @@ class QueryBuilder:
                 f"argMaxIf({identifier}, {priority}, {identifier} IS NOT NULL) "
                 f"{direction}, _x_name, _x_nonce, _x_seq"
             )
-        selected = ["_x_name", "_x_nonce", "_x_seq"]
+        if self._prefer_local:
+            local = self._parameter(self.store._identity)
+            order_sql = f"(_x_identity = {local}) DESC, {order_sql}"
+            limit_sql = "LIMIT 1"
+        order_sql += ", _x_identity"
+        selected = ["_x_name", "_x_nonce", "_x_seq", "_x_identity"]
         result_columns = list(selected)
         if read:
             folded_columns = sorted(
@@ -1314,25 +1385,25 @@ class QueryBuilder:
                 )
                 result_columns.extend(folded_columns)
         grouped = True
-        if self._latest:
+        if self._latest and not self._prefer_local:
             # Without node-level predicates, the newest event identifies the newest
             # node directly. Otherwise resolve candidates before reading wide values.
             winner_order = (
                 order_sql
                 if having
-                else "__x_write DESC, _x_seq DESC, _x_name, _x_nonce"
+                else "__x_write DESC, _x_seq DESC, _x_name, _x_nonce, _x_identity"
             )
-            if len(result_columns) > 3:
+            if len(result_columns) > 4:
                 winner = self._select_sql(
                     source,
-                    [identity],
+                    [_NODE_KEY],
                     filters,
                     having,
                     winner_order,
                     "LIMIT 1",
                     grouped=bool(having),
                 )
-                filters = [*scope, f"({identity}) IN ({winner})"]
+                filters = [*scope, f"({_NODE_KEY}) IN ({winner})"]
                 having = []
             elif not having:
                 grouped = False
@@ -1362,7 +1433,7 @@ class QueryBuilder:
         """Compile candidate, winner, and value reads with the same scope rules."""
         where_sql = f"WHERE {' AND '.join(filters)}" if filters else ""
         having_sql = f"HAVING {' AND '.join(having)}" if having else ""
-        group_sql = "GROUP BY _x_name, _x_nonce, _x_seq" if grouped else ""
+        group_sql = "GROUP BY _x_identity, _x_name, _x_nonce, _x_seq" if grouped else ""
         order_sql = f"ORDER BY {order_sql}" if order_sql else ""
         return f"""
             SELECT {", ".join(selected)}
@@ -1418,6 +1489,7 @@ class _SerializedQueryBuilder(QueryBuilder):
             "execution": self._execution,
             "finished": self._finished,
             "latest": self._latest,
+            "local": self._local,
             "sorting": self._sorting,
             "tag": self._tag,
         }

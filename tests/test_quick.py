@@ -14,6 +14,11 @@ from theseus.store import ObjectStore
 from tests.test_store_clickhouse import clickhouse_server
 
 
+@pytest.fixture(autouse=True)
+def isolate_quick_metadata(monkeypatch):
+    monkeypatch.delenv("THESEUS_METADATA", raising=False)
+
+
 @dataclass
 class QuickConfig:
     value: int = field("quick/value", default=1)
@@ -678,3 +683,20 @@ def test_metadata_environment_and_explicit_precedence(tmp_path, monkeypatch, ent
     assert not (tmp_path / "changed.chdb").exists()
     if override is not None:
         assert not (tmp_path / "environment.chdb").exists()
+
+
+@pytest.mark.parametrize("action", ["branch", "resume"])
+def test_quick_selects_local_checkpoint_in_shared_database(tmp_path, action):
+    metadata = str(tmp_path / "shared.chdb")
+    nodes = seed_nodes(str(tmp_path), metadata)
+    other = tmp_path / "other"
+    other.mkdir()
+    seed_nodes(str(other), metadata)
+    store = ObjectStore.local(other, metadata=metadata)
+    with store.blob(nodes[1].next(), {"_x_checkpoint": True}):
+        pass
+    store.close()
+
+    with quick(tmp_path, metadata_cnx=metadata) as q:
+        getattr(q.find().name("source").checkpoint(), action)()
+        assert q.base == nodes[1]

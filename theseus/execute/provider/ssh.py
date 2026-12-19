@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
+from pydantic import PositiveInt
 
 from theseus.base import SUPPORTED_CHIPS
 from theseus.base.hardware import Cluster, ClusterMachine, HardwareResult, match
@@ -17,6 +18,7 @@ from theseus.execute.bootstrap import generate
 from theseus.execute.combobulator import Combobulation
 from theseus.execute.provider.base import Provider
 from theseus.execute.provider.utils import (
+    RunHandle,
     RunResult,
     ShipResult,
     copy,
@@ -42,6 +44,41 @@ class SSHConfig:
     chips: dict[str, int] = field(default_factory=dict)
     uv_groups: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
+
+
+class SSHRunHandle(RunHandle):
+    """The original bootstrap process on an SSH host."""
+
+    kind: Literal["ssh"] = "ssh"
+    host: str
+    pid: PositiveInt
+    bootstrap: str
+    dispatch: str
+
+    def _probe(self, terminate: bool) -> bool:
+        # Check the launch paths on the host before signalling a possibly reused PID.
+        expected = shlex.quote(f"bash {self.bootstrap} {self.dispatch}")
+        action = f"kill -TERM {self.pid} || exit 2; " if terminate else ""
+        command = (
+            f"args=$(ps -ww -p {self.pid} -o args=) || "
+            "{ test $? -eq 1 || exit 2; args=''; }; "
+            f'if test "$args" = {expected}; then {action}echo active; else echo absent; fi'
+        )
+        result = run(command, self.host, timeout=30, max_attempts=1)
+        state = result.checked_stdout().strip()
+        if state not in {"active", "absent"} or (
+            state == "absent" and result.stderr.strip()
+        ):
+            raise RuntimeError(
+                result.stderr.strip() or f"Unexpected SSH response: {state!r}"
+            )
+        return state == "active"
+
+    def exists(self) -> bool:
+        return self._probe(terminate=False)
+
+    def terminate(self) -> bool:
+        return self._probe(terminate=True)
 
 
 #### provider ####
@@ -273,7 +310,7 @@ class SSHProvider(Provider):
                 launched = verified
 
         job_id = launched.stdout.strip().splitlines()[-1] if launched.stdout else ""
-        if launched.ok and not job_id.isdigit():
+        if launched.ok and not (job_id.isdecimal() and int(job_id) > 0):
             launched = RunResult(
                 1,
                 launched.stdout,
@@ -289,4 +326,12 @@ class SSHProvider(Provider):
             (log,),
             job_ids,
             launched,
+            run_handle=SSHRunHandle(
+                host=self.host.ssh,
+                pid=int(job_id),
+                bootstrap=bootstrap,
+                dispatch=dispatch,
+            )
+            if launched.ok
+            else None,
         )

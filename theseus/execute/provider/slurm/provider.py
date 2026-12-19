@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
+from pydantic import PositiveInt
 
 from theseus.base import Chip, SUPPORTED_CHIPS
 from theseus.base.hardware import Cluster, ClusterMachine, HardwareResult
@@ -17,6 +18,7 @@ from theseus.execute.combobulator import Combobulation
 from theseus.execute.provider.base import Provider
 from theseus.execute.provider.slurm import availability
 from theseus.execute.provider.utils import (
+    RunHandle,
     RunResult,
     ShipResult,
     copy,
@@ -60,6 +62,44 @@ class SlurmConfig:
     cpu_partitions: list[str] = field(default_factory=list)
     annotations: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
+
+
+class SlurmRunHandle(RunHandle):
+    """A batch allocation on a particular login host."""
+
+    kind: Literal["slurm"] = "slurm"
+    host: str
+    job_id: PositiveInt
+    job_name: str
+
+    def exists(self) -> bool:
+        # Filter by name so a completed job gives an empty queue instead of
+        # squeue's ambiguous "invalid job id" error. Match the numeric ID too.
+        command = f"squeue -h -n {shlex.quote(self.job_name)} -t all -o '%i|%T'"
+        rows = run(command, self.host, timeout=30).checked_stdout().splitlines()
+        for row in rows:
+            job_id, state = row.split("|", 1)
+            if job_id == str(self.job_id):
+                return state not in {
+                    "BOOT_FAIL",
+                    "CANCELLED",
+                    "COMPLETED",
+                    "DEADLINE",
+                    "FAILED",
+                    "NODE_FAIL",
+                    "OUT_OF_MEMORY",
+                    "PREEMPTED",
+                    "REVOKED",
+                    "TIMEOUT",
+                }
+        return False
+
+    def terminate(self) -> bool:
+        if not self.exists():
+            return False
+        command = f"scancel --quiet --name={shlex.quote(self.job_name)} {self.job_id}"
+        run(command, self.host, timeout=30, max_attempts=1).checked_stdout()
+        return True
 
 
 #### provider ####
@@ -363,7 +403,7 @@ class SlurmProvider(Provider):
             if submitted.ok and submitted.stdout.strip()
             else ()
         )
-        if job_ids and not job_ids[0].isdigit():
+        if job_ids and not (job_ids[0].isdecimal() and int(job_ids[0]) > 0):
             submitted = RunResult(
                 1,
                 submitted.stdout,
@@ -379,6 +419,11 @@ class SlurmProvider(Provider):
             logs,
             job_ids,
             submitted,
+            run_handle=SlurmRunHandle(
+                host=self.host.ssh, job_id=int(job_ids[0]), job_name=job_name
+            )
+            if job_ids
+            else None,
         )
 
     def _sbatch(

@@ -8,7 +8,7 @@ import re
 import shlex
 from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 
@@ -17,6 +17,7 @@ from theseus.base.hardware import Cluster, ClusterMachine, HardwareResult
 from theseus.execute.bootstrap import generate
 from theseus.execute.provider.base import Provider
 from theseus.execute.provider.utils import (
+    RunHandle,
     RunResult,
     ShipResult,
     place,
@@ -24,14 +25,53 @@ from theseus.execute.provider.utils import (
 )
 from theseus.execute.provider.volcano.config import VolcanoConfig
 from theseus.execute.provider.volcano.manifest import manifest
-from theseus.execute.provider.volcano.transport import Kubernetes
+from theseus.execute.provider.volcano.transport import Kubernetes, kubectl
 
 if TYPE_CHECKING:
     from theseus.execute.combobulator import Combobulation
     from theseus.execute.config import DispatchConfig
     from theseus.execute.dispatch import DispatchSpec
 
-__all__ = ["VolcanoConfig", "VolcanoProvider"]
+__all__ = ["VolcanoConfig", "VolcanoProvider", "VolcanoRunHandle"]
+
+
+class VolcanoRunHandle(RunHandle):
+    """A single Volcano job identified by its Kubernetes UID."""
+
+    kind: Literal["volcano"] = "volcano"
+    namespace: str
+    context: str | None
+    kubeconfig: str | None
+    name: str
+    uid: str
+
+    def _job(self, action: str, *flags: str) -> str:
+        return kubectl(
+            action,
+            "jobs.batch.volcano.sh",
+            self.name,
+            "--ignore-not-found",
+            *flags,
+            namespace=self.namespace,
+            context=self.context,
+            kubeconfig=self.kubeconfig,
+        ).checked_stdout()
+
+    def exists(self) -> bool:
+        payload = self._job("get", "-o", "json")
+        if not payload.strip():
+            return False
+        job = json.loads(payload)
+        if job["metadata"]["uid"] != self.uid:
+            return False
+        phase = job.get("status", {}).get("state", {}).get("phase")
+        return phase not in {"Completed", "Failed", "Aborted", "Terminated"}
+
+    def terminate(self) -> bool:
+        if not self.exists():
+            return False
+        self._job("delete", "--wait=false")
+        return True
 
 
 @dataclass(frozen=True)
@@ -197,25 +237,34 @@ class VolcanoProvider(Provider):
         # create prevents an existing nonce from being silently changed/restarted.
         logger.debug("VOLCANO | submitting job {} with {} workers", name, len(machines))
         launched = transport.run(
-            "create", "-f", "-", data=json.dumps(job).encode(), timeout=timeout
+            "create",
+            "-f",
+            "-",
+            "-o",
+            "jsonpath={.metadata.uid}",
+            data=json.dumps(job).encode(),
+            timeout=timeout,
         )
-        if not launched.ok:
+        uid = launched.stdout.strip() if launched.ok else ""
+        if not uid:
             logger.debug(
-                "VOLCANO | create failed; checking for an identical existing job {}",
+                "VOLCANO | checking for an identical existing job {}",
                 name,
             )
             existing = transport.run(
                 "get", "jobs.batch.volcano.sh", name, "-o", "json", timeout=timeout
             )
-            if (
-                existing.ok
-                and json.loads(existing.stdout)
-                .get("metadata", {})
-                .get("annotations", {})
-                .get("theseus.dev/dispatch-sha256")
-                == fingerprint
-            ):
-                launched = RunResult(0, name, "")
+            if existing.ok:
+                metadata = json.loads(existing.stdout)["metadata"]
+                if (
+                    metadata.get("annotations", {}).get("theseus.dev/dispatch-sha256")
+                    == fingerprint
+                ):
+                    uid = metadata["uid"]
+            if not uid and launched.ok:
+                launched = RunResult(1, "", "Volcano returned no job UID")
+        if uid:
+            launched = RunResult(0, name, launched.stderr if launched.ok else "")
         return ShipResult(
             self.name,
             self.host.context or "kubectl",
@@ -225,4 +274,13 @@ class VolcanoProvider(Provider):
             tuple(f"{name}-worker-{index}" for index in range(len(machines))),
             (name,) if launched.ok else (),
             launched,
+            run_handle=VolcanoRunHandle(
+                namespace=self.host.namespace,
+                context=self.host.context,
+                kubeconfig=self.host.kubeconfig,
+                name=name,
+                uid=uid,
+            )
+            if launched.ok
+            else None,
         )

@@ -166,16 +166,23 @@ SUPPORTED_CHIPS: dict[str, Chip] = {
     # https://docs.cloud.google.com/tpu/docs/v5e
     "tpu-v5e": Chip(
         name="tpu-v5e",
-        display_name="Google TPU v5e",
+        display_name="TPU v5 lite",
         memory=int(16 * 1024**3),
         flops=TheoreticalFLOPS(bfloat16=197.0, float32=None),
     ),
     # https://docs.cloud.google.com/tpu/docs/v5p
     "tpu-v5p": Chip(
         name="tpu-v5p",
-        display_name="Google TPU v5p",
+        display_name="TPU v5",
         memory=int(95 * 1024**3),
         flops=TheoreticalFLOPS(bfloat16=459.0, float32=None),
+    ),
+    # https://docs.cloud.google.com/tpu/docs/v6e
+    "tpu-v6e": Chip(
+        name="tpu-v6e",
+        display_name="TPU v6 lite",
+        memory=int(32 * 1024**3),
+        flops=TheoreticalFLOPS(bfloat16=918.0, float32=None),
     ),
     # PG199 board identifier: no verified precision-specific peak.
     "drive-pg199": Chip(

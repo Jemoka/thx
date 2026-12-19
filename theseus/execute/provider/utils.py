@@ -1,5 +1,6 @@
 """Shared primitives for remote execution providers."""
 
+from abc import ABC, abstractmethod
 import shlex
 import subprocess
 import threading
@@ -8,6 +9,9 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from loguru import logger
 
@@ -28,6 +32,45 @@ class RunResult:
         """Return whether the remote command succeeded."""
         return self.returncode == 0
 
+    def checked_stdout(self) -> str:
+        """Keep transport errors distinct from a successful empty lookup."""
+        if not self.ok:
+            raise RuntimeError(
+                self.stderr.strip() or f"Remote command exited {self.returncode}"
+            )
+        return self.stdout
+
+
+class RunHandle(BaseModel, ABC):
+    """Serializable identity of a submitted execution, independent of the caller."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    @abstractmethod
+    def exists(self) -> bool:
+        """Return whether the run is pending or active. Raise if the lookup fails."""
+
+    @abstractmethod
+    def terminate(self) -> bool:
+        """Request cancellation. Return False if already gone, raise on error."""
+
+    @staticmethod
+    def restore(payload: str | bytes) -> "RunHandle":
+        """Restore a built-in provider handle saved with model_dump_json()."""
+        from theseus.execute.provider import (
+            SSHRunHandle,
+            SlurmRunHandle,
+            TPURunHandle,
+            VolcanoRunHandle,
+        )
+
+        return TypeAdapter(
+            Annotated[
+                SSHRunHandle | SlurmRunHandle | TPURunHandle | VolcanoRunHandle,
+                Field(discriminator="kind"),
+            ]
+        ).validate_json(payload)
+
 
 @dataclass(frozen=True)
 class ShipResult:
@@ -41,6 +84,7 @@ class ShipResult:
     logs: tuple[str, ...]
     job_ids: tuple[str, ...]
     remote: RunResult
+    run_handle: RunHandle | None = None
 
     @property
     def ok(self) -> bool:

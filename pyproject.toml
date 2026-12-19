@@ -50,22 +50,22 @@ huggingface = [
     "accelerate>=1.13.0",
 ]
 cuda13 = [
-    "jax[cuda13]>=0.4.23",
+    "jax[cuda13]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 cuda12 = [
-    "jax[cuda12]>=0.4.23",
+    "jax[cuda12]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 tpu = [
-    "jax[tpu]>=0.4.23",
+    "jax[tpu]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 cpu = [
-    "jax>=0.4.23",
+    "jax>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
@@ -130,22 +130,22 @@ huggingface = [
     "accelerate>=1.13.0",
 ]
 cuda13 = [
-    "jax[cuda13]>=0.4.23",
+    "jax[cuda13]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 cuda12 = [
-    "jax[cuda12]>=0.4.23",
+    "jax[cuda12]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 tpu = [
-    "jax[tpu]>=0.4.23",
+    "jax[tpu]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 cpu = [
-    "jax>=0.4.23",
+    "jax>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]

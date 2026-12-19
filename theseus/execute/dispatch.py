@@ -16,7 +16,9 @@ from theseus.execute.provider import (
     SlurmProvider,
     SSHConfig,
     SSHProvider,
+    TPUConfig,
     VolcanoConfig,
+    TPUProvider,
     VolcanoProvider,
 )
 
@@ -58,6 +60,8 @@ class DispatchSpec(BaseModel):
             raise ValueError(f"Dispatch providers are not configured: {missing}")
 
         hosts = tuple(configured.values())
+        if len(hosts) == 1 and isinstance(hosts[0], TPUConfig):
+            return TPUProvider(next(iter(provider_names)), hosts[0]).ship(self, config)
         if all(isinstance(host, VolcanoConfig) for host in hosts):
             if len(provider_names) != 1:
                 raise ValueError("A Volcano dispatch must use one provider")

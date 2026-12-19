@@ -1,0 +1,15 @@
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    allocation_id TEXT NOT NULL,
+    storage TEXT NOT NULL,
+    dispatch TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'running', 'failed', 'done')),
+    started_at REAL,
+    retry_at REAL,
+    run_handle TEXT,
+    error TEXT,
+    preemptions INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX jobs_by_allocation ON jobs (allocation_id, state, id);
+CREATE UNIQUE INDEX occupied_allocations ON jobs (allocation_id) WHERE state = 'running';

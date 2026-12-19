@@ -125,7 +125,7 @@ class ForkingBlock(ThoughtBlock):
     def clipped_logsigmoid(x: jax.Array, min_val: float = -20.0) -> jax.Array:
         """Compute log-sigmoid with clipping for numerical stability."""
         logsigmoid = -jax.nn.softplus(-x)
-        return jnp.clip(logsigmoid, a_min=min_val)
+        return jnp.clip(logsigmoid, min=min_val)
 
     # self.clipped_logsigmoid = clipped_logsigmoid
 

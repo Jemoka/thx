@@ -1,0 +1,4 @@
+UPDATE resources SET state = 'failed' WHERE state = 'terminating';
+DELETE FROM actions WHERE schedule = 'monitor';
+ALTER TABLE jobs DROP COLUMN attempt_log_dir;
+ALTER TABLE jobs DROP COLUMN missing_since;

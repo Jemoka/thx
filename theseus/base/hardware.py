@@ -95,6 +95,8 @@ class Cluster(BaseModel):
 
 class ClusterMachine(BaseModel):
     name: str
+    # A provider can resolve to several concrete VMs in a single dispatch.
+    instance: str | None = Field(default=None, exclude_if=lambda value: value is None)
     cluster: Cluster
     resources: dict[Chip, int]
 
@@ -253,7 +255,10 @@ def local(
                     candidate
                     for key, candidate in SUPPORTED_CHIPS.items()
                     if key.startswith("tpu-")
-                    and key.removeprefix("tpu-") in device_kind_lower
+                    and (
+                        candidate.display_name.lower() == device_kind_lower
+                        or key.removeprefix("tpu-") in device_kind_lower
+                    )
                 ),
                 Chip(
                     name=f"tpu-{device_kind_lower.replace(' ', '-')}",

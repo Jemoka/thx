@@ -134,9 +134,28 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         | Type[DatasetComponent]
         | List[Sampling | Type[DatasetComponent]],
     ) -> List[Sampling]:
+        """Preserve explicit rates; bare datasets equally share the remainder."""
         declared = datasets if isinstance(datasets, list) else [datasets]
+
+        accounted_fraction = sum(
+            dataset.rate for dataset in declared if isinstance(dataset, Sampling)
+        )
+        # Match Strategy's tolerance when explicit rates round above one.
+        if accounted_fraction - 1.0 >= 1e-6:
+            raise ValueError(
+                f"Explicit sampling rates exceed 1, got {accounted_fraction}"
+            )
+        accounted_count = sum(
+            1 for dataset in declared if isinstance(dataset, Sampling)
+        )
+        additional_fraction = max(0.0, 1.0 - accounted_fraction) / max(
+            1, len(declared) - accounted_count
+        )
+
         return [
-            dataset if isinstance(dataset, Sampling) else Sampling(dataset, rate=1.0)
+            dataset
+            if isinstance(dataset, Sampling)
+            else Sampling(dataset, rate=additional_fraction)
             for dataset in declared
         ]
 
@@ -184,8 +203,10 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         """
 
         self._profiler: Profiler | None = None
+        self._train_flops = 0.0
+        self._step_flops = 0.0
+        self._flops_restored = False
         super().__init__(spec, base=base)
-        self._debug_config = copy.deepcopy(current_config())
         preview = spec.model_copy(update={"hardware": spec.hardware.redacted()})
         logger.info(f"TOPOLOGY | \n{preview.model_dump_json(indent=2)}\n")
 
@@ -195,6 +216,8 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         logger.debug("TRAINER | Initializing Topology")
         topology = self._init_topology(spec)
         self.model  # Hydrate while the configuration context is active.
+        # Snapshot after hydration, from_pretrained patches its architecture in.
+        self._debug_config = copy.deepcopy(current_config())
         self.data_seed = int(jax_random.key_data(self.key)[-1])
         self.key, self.init_key, self.dropout_key = jax_random.split(self.key, num=3)
         # Populate both caches while configuration is active, before JAX tracing.
@@ -486,6 +509,8 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
     def apply(self, state: PyTree[Any], metadata: Dict[str, Any]) -> None:
         """Install the restored state, including its completed optimizer step."""
         self._set_state(cast(train_state.TrainState, state))
+        self._flops_restored = "train/flops" in metadata
+        self._train_flops = float(metadata.get("train/flops", 0.0))
 
     def evaluator(self) -> Optional[Evaluator[M]]:
         """define what evaluator to use"""
@@ -632,6 +657,47 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         return logits, loss, meta
 
     @classmethod
+    def compute_gradients(
+        cls,
+        state: train_state.TrainState,
+        params: PyTree[jax.Array],
+        batch: PyTree[jax.Array],  # (B, T) each
+        key: jax.Array,
+        accumulate_steps: int,
+        *,
+        sharding: ParameterShardingContext,
+        activation_checkpointing: bool = False,
+    ) -> Tuple[jax.Array, PyTree[jax.Array], Any]:
+        """Backprop one micro-batch, returning (loss, grads, meta) scaled by 1/S.
+
+        Override to compute gradients another way, train_step accumulates them.
+        """
+        payload = batch
+
+        @partial(jax.checkpoint, policy=None if activation_checkpointing else lambda op, *_, **__: op.name not in {"sharding_constraint", "convert_element_type", "reshape", "transpose"})  # fmt: skip
+        def loss_fn(params: PyTree[jax.Array]) -> Tuple[jax.Array, Any]:
+            with (
+                jax.named_scope("forward"),
+                jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh),
+                flax.linen.logical_axis_rules(sharding.parameter_fwdbwd_mapping),
+            ):
+                logits, loss, meta = cls.forward(
+                    state,
+                    params,
+                    payload,
+                    key=key,
+                    deterministic=False,
+                )
+            return loss / accumulate_steps, meta
+
+        with jax.named_scope("forward_backward"):
+            (loss, meta), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+                params
+            )  # loss: scalar, grads: PyTree
+
+        return loss, grads, meta
+
+    @classmethod
     @jax.named_call
     def train_step(
         cls,
@@ -669,38 +735,6 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             compute_params, parameter_storage_sharding
         )
 
-        def train_eval(
-            state: train_state.TrainState,
-            params: PyTree[jax.Array],
-            batch: PyTree[jax.Array],  # (B, T) each
-            key: jax.Array,
-            accumulate_steps: int,
-        ) -> Tuple[jax.Array, PyTree[jax.Array], Any]:
-            payload = batch
-
-            @partial(jax.checkpoint, policy=None if activation_checkpointing else lambda op, *_, **__: op.name not in {"sharding_constraint", "convert_element_type", "reshape", "transpose"})  # fmt: skip
-            def loss_fn(params: PyTree[jax.Array]) -> Tuple[jax.Array, Any]:
-                with (
-                    jax.named_scope("forward"),
-                    jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh),
-                    flax.linen.logical_axis_rules(sharding.parameter_fwdbwd_mapping),
-                ):
-                    logits, loss, meta = cls.forward(
-                        state,
-                        params,
-                        payload,
-                        key=key,
-                        deterministic=False,
-                    )
-                return loss / accumulate_steps, meta
-
-            with jax.named_scope("forward_backward"):
-                (loss, meta), grads = jax.value_and_grad(loss_fn, has_aux=True)(
-                    params
-                )  # loss: scalar, grads: PyTree
-
-            return loss, grads, meta
-
         def reduce(
             carry: Tuple[PyTree[jax.Array], jax.Array, jax.Array],
             batch_item: Any,  # PyTree with single batch (B, T)
@@ -713,8 +747,14 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     (grad, loss, key, params, batch_item)
                 )
             key, subkey = jax_random.split(key)
-            loss_single, grad_single, meta = train_eval(
-                state, params, batch_item, subkey, accumulate_steps
+            loss_single, grad_single, meta = cls.compute_gradients(
+                state,
+                params,
+                batch_item,
+                subkey,
+                accumulate_steps,
+                sharding=sharding,
+                activation_checkpointing=activation_checkpointing,
             )
             grad_single = jax.lax.with_sharding_constraint(  # type: ignore[no-untyped-call]
                 grad_single, parameter_storage_sharding
@@ -774,6 +814,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         batch: PyTree[jax.Array],  # (S, B, T) each
         *,
         sharding: ParameterShardingContext,
+        fsdp: bool = False,
     ) -> Tuple[jax.Array, jax.Array, Any]:
         """Compute validation loss over S micro-batches.
 
@@ -792,13 +833,17 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         ) -> Tuple[Tuple[jax.Array, jax.Array], Any]:
             from typing import cast as type_cast
 
+            params = state.params
+            if fsdp:
+                # Keep gathered weights inside this validation microbatch.
+                params, carry, xb_item = jax.lax.optimization_barrier(  # type: ignore[no-untyped-call]
+                    (params, carry, xb_item)
+                )
             loss_sum, count = carry
 
             # Cast to PyTree for forward call
             xb_pytree: PyTree[jax.Array] = type_cast(PyTree[jax.Array], xb_item)
-            params_pytree: PyTree[jax.Array] = type_cast(
-                PyTree[jax.Array], state.params
-            )
+            params_pytree: PyTree[jax.Array] = type_cast(PyTree[jax.Array], params)
             with (
                 jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh),
                 flax.linen.logical_axis_rules(sharding.parameter_fwdbwd_mapping),
@@ -823,12 +868,25 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             n = mask.sum()  # count real tokens: scalar
             return (loss_sum + loss_i * n, count + n), meta
 
-        # scan over S micro-batches, accumulating weighted loss
-        (loss_sum, count), metas = jax.lax.scan(
-            reduce, (jnp.array(0.0), jnp.array(0)), batch
+        # Only the last microbatch's diagnostics are returned. Carry them instead
+        # of stacking potentially large plots across every validation microbatch.
+        initial, first_meta = reduce(
+            (jnp.array(0.0), jnp.array(0)),
+            jax.tree.map(lambda x: x[0], batch),
         )
 
-        last_meta: Any = jax.tree_util.tree_map(lambda x: x[-1], metas)
+        def reduce_remaining(
+            carry: Tuple[jax.Array, jax.Array, Any], xb_item: Any
+        ) -> Tuple[Tuple[jax.Array, jax.Array, Any], None]:
+            loss_sum, count, _ = carry
+            totals, meta = reduce((loss_sum, count), xb_item)
+            return (*totals, meta), None
+
+        (loss_sum, count, last_meta), _ = jax.lax.scan(
+            reduce_remaining,
+            (*initial, first_meta),
+            jax.tree.map(lambda x: x[1:], batch),
+        )
 
         return loss_sum, count, last_meta
 
@@ -838,8 +896,13 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         batch = self._to_global(self._reshape_batch(self.batch("val")))
         data_shard = NamedSharding(self.mesh, P(None, Axis.BATCH, None))  # type: ignore
 
+        assert self.spec.topology is not None
         valid_step_inner_jit = jax.jit(
-            partial(self.val_step, sharding=self.sharding_context),
+            partial(
+                self.val_step,
+                sharding=self.sharding_context,
+                fsdp=self.spec.topology.shard.fsdp,
+            ),
             in_shardings=(self.state_sharding, data_shard),
             out_shardings=(None, None, None),
         )
@@ -930,14 +993,14 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
     #### training ####
 
     def mfu(self) -> None:
-        """Prepare theoretical compute seconds per update; None means unavailable."""
+        """Prepare estimated work per update, independently of hardware peak."""
         self._mfu_seconds: float | None = None
-        assert self.spec.topology is not None
-        topology = self.spec.topology
-        peak = getattr(topology.chip.flops, self.model.activation_dtype, None)
         overhead = self.OPTIMIZER.flops_per_param
-        if peak is None or overhead is None:
-            return
+        if overhead is None:
+            logger.warning(
+                "FLOPS | optimizer estimate unavailable; excluding optimizer work"
+            )
+            overhead = 0.0
 
         # LoRA stores the model's original variables separately from trainable params.
         params = getattr(self.state, "base_params", self.state.params)
@@ -945,8 +1008,32 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             model_flops = self.model.bind({"params": params}).flops(
                 self.args.block_size
             )
+        if not np.isfinite(model_flops) or model_flops <= 0:
+            logger.warning(
+                "FLOPS | model estimate unavailable; approximating with 6 * parameters * tokens"
+            )
+            model_flops = (
+                6
+                * sum(leaf.size for leaf in jax.tree.leaves(params))
+                * self.args.block_size
+            )
         nparams = sum(leaf.size for leaf in jax.tree.leaves(self.state.params))
         flops = model_flops * self.args.batch_size + overhead * nparams
+        self._step_flops = float(flops)
+        if not self._flops_restored:
+            self._train_flops = int(self.state.step) * self._step_flops
+            if int(self.state.step):
+                logger.warning(
+                    "FLOPS | checkpoint has no train/flops; estimating {} completed steps using the current model and batch configuration",
+                    int(self.state.step),
+                )
+            self._flops_restored = True
+
+        assert self.spec.topology is not None
+        topology = self.spec.topology
+        peak = getattr(topology.chip.flops, self.model.activation_dtype, None)
+        if peak is None or peak <= 0:
+            return
         # TPU v2/v3 expose two JAX devices per physical chip.
         chips = topology.device_count / (
             2 if topology.chip.name in {"tpu-v2", "tpu-v3"} else 1
@@ -988,8 +1075,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 if self.args.validate:
                     valid_step = self._make_valid_step()
                 state_type = type(self.state)
-                if report_time is not None:
-                    self.mfu()
+                self.mfu()
 
             self.dropout_key, subkey = jax_random.split(self.dropout_key)
             with (
@@ -1002,6 +1088,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     subkey,
                     self.accumulate_steps,
                 )
+            self._train_flops += self._step_flops
             if report_time is not None:
                 mfu_work = (
                     mfu_work + self._mfu_seconds
@@ -1034,6 +1121,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     train_metrics["train/tokens"] = (
                         step * self.args.batch_size * self.args.block_size
                     )
+                    train_metrics["train/flops"] = self._train_flops
                     train_metrics["train/loss"] = loss_val
                     train_metrics["train/grad_norm"] = float(jax.device_get(grad_norm))
                     train_meta_host = jax.device_get(train_meta)
@@ -1081,6 +1169,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 val_metrics["train/tokens"] = (
                     step * self.args.batch_size * self.args.block_size
                 )
+                val_metrics["train/flops"] = self._train_flops
                 if self.main_process():
                     self.log(val_metrics)
                     logger.info("VAL | {}", step)
@@ -1101,7 +1190,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
     def checkpoint(self) -> None:
         """Save the current training state, including its optimizer step."""
 
-        super().save(self.state, {})
+        super().save(self.state, {"train/flops": self._train_flops})
 
         if self.main_process():
             self.log({"checkpoint": 1})
@@ -1116,6 +1205,6 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
     def run(self) -> None:
         """main entry point to run training, called on all nodes"""
         super().run()
-        self._mfu_started = time.perf_counter()
         self.mfu()
+        self._mfu_started = time.perf_counter()
         self.train()

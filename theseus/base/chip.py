@@ -98,6 +98,19 @@ SUPPORTED_CHIPS: dict[str, Chip] = {
         memory=int(96 * 1024**3),
         flops=TheoreticalFLOPS(bfloat16=467.80416, float32=120.0),
     ),
+    # Smaller Ampere cards; leave precision-specific peaks unclaimed.
+    # https://www.nvidia.com/en-au/products/workstations/rtx-a5000/
+    "a5000": Chip(
+        name="a5000",
+        display_name="Nvidia RTX A5000",
+        memory=int(24 * 1024**3),
+    ),
+    # https://www.nvidia.com/en-eu/geforce/graphics-cards/30-series/rtx-3090/
+    "rtx3090": Chip(
+        name="rtx3090",
+        display_name="Nvidia GeForce RTX 3090",
+        memory=int(24 * 1024**3),
+    ),
     # RTX A6000 and RTX 6000 Ada: table 2, dense BF16 with FP32 accumulate.
     # https://images.nvidia.com/aem-dam/en-zz/Solutions/technologies/NVIDIA-ADA-GPU-PROVIZ-Architecture-Whitepaper_1.1.pdf
     "a6000": Chip(
@@ -153,16 +166,23 @@ SUPPORTED_CHIPS: dict[str, Chip] = {
     # https://docs.cloud.google.com/tpu/docs/v5e
     "tpu-v5e": Chip(
         name="tpu-v5e",
-        display_name="Google TPU v5e",
+        display_name="TPU v5 lite",
         memory=int(16 * 1024**3),
         flops=TheoreticalFLOPS(bfloat16=197.0, float32=None),
     ),
     # https://docs.cloud.google.com/tpu/docs/v5p
     "tpu-v5p": Chip(
         name="tpu-v5p",
-        display_name="Google TPU v5p",
+        display_name="TPU v5",
         memory=int(95 * 1024**3),
         flops=TheoreticalFLOPS(bfloat16=459.0, float32=None),
+    ),
+    # https://docs.cloud.google.com/tpu/docs/v6e
+    "tpu-v6e": Chip(
+        name="tpu-v6e",
+        display_name="TPU v6 lite",
+        memory=int(32 * 1024**3),
+        flops=TheoreticalFLOPS(bfloat16=918.0, float32=None),
     ),
     # PG199 board identifier: no verified precision-specific peak.
     "drive-pg199": Chip(

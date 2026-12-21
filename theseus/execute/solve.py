@@ -13,7 +13,9 @@ from theseus.execute.provider import (
     SlurmProvider,
     SSHConfig,
     SSHProvider,
+    TPUConfig,
     VolcanoConfig,
+    TPUProvider,
     VolcanoProvider,
 )
 
@@ -36,7 +38,7 @@ def solve(
     config: DispatchConfig | None = None,
     timeout: float = 30.0,
 ) -> SolveResult:
-    """Find the first configured SSH or SLURM provider that can run an execution.
+    """Find the first configured provider that can run an execution.
 
     Args:
         execution: Declarative execution and its resource constraints.
@@ -76,6 +78,8 @@ def solve(
             provider = SSHProvider(name, host)
         elif isinstance(host, SlurmConfig):
             provider = SlurmProvider(name, host)
+        elif isinstance(host, TPUConfig):
+            provider = TPUProvider(name, host)
         elif isinstance(host, VolcanoConfig):
             provider = VolcanoProvider(name, host)
         else:
@@ -84,7 +88,7 @@ def solve(
         result = provider.solve(execution, config, timeout)
         if result is not None:
             logger.info(
-                "SOLVE | selected {}: {} GPUs across {} hosts",
+                "SOLVE | selected {}: {} chips across {} hosts",
                 name,
                 result.total_chips,
                 len(result.hosts),

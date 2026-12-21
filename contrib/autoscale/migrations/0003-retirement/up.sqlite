@@ -1,0 +1,9 @@
+ALTER TABLE jobs ADD COLUMN missing_since REAL;
+ALTER TABLE jobs ADD COLUMN attempt_log_dir TEXT;
+
+UPDATE resources SET state = 'terminating'
+WHERE state != 'ended' AND json_extract(handle, '$.single_use') = 1
+  AND EXISTS (SELECT 1 FROM jobs WHERE allocation_id = resources.identity
+              AND state IN ('failed', 'done'))
+  AND NOT EXISTS (SELECT 1 FROM jobs WHERE allocation_id = resources.identity
+                  AND state IN ('ready', 'running'));

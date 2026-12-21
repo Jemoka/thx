@@ -125,7 +125,7 @@ class ForkingBlock(ThoughtBlock):
     def clipped_logsigmoid(x: jax.Array, min_val: float = -20.0) -> jax.Array:
         """Compute log-sigmoid with clipping for numerical stability."""
         logsigmoid = -jax.nn.softplus(-x)
-        return jnp.clip(logsigmoid, a_min=min_val)
+        return jnp.clip(logsigmoid, min=min_val)
 
     # self.clipped_logsigmoid = clipped_logsigmoid
 
@@ -264,12 +264,11 @@ class ForkingBlock(ThoughtBlock):
         The caller applies replacements only to new children, keeping selection
         fixed-size for JAX and retaining keep children unchanged.
         """
+        initializer = nn.initializers.normal(stddev=1 / jnp.sqrt(self.n_embd))
         embedding = self.param(
             "fork_embedding",
             nn.with_logical_partitioning(
-                lambda rng, shape: (
-                    jax.random.normal(rng, shape) * (1 / jnp.sqrt(self.n_embd))
-                ),
+                initializer,
                 (Axes.N_EMBD.value,),
             ),
             (self.n_embd,),

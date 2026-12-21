@@ -37,25 +37,26 @@ class CCAligned(StreamingPretrainingDataset):
 
     def __init__(self) -> None:
         self.lang = configure(self.CONFIG).language
-        self._urls = [
-            f"{_BASE_URL}en_XX-{self.lang}.tsv.xz",
-            f"{_BASE_URL}{self.lang}-en_XX.tsv.xz",
-        ]
+        # Target column follows the filename's pair order.
+        self._url_columns = {
+            f"{_BASE_URL}en_XX-{self.lang}.tsv.xz": 1,
+            f"{_BASE_URL}{self.lang}-en_XX.tsv.xz": 0,
+        }
 
-    def _open(self) -> Any:
-        for url in self._urls:
+    def _open(self) -> tuple[Any, int]:
+        for url, column in self._url_columns.items():
             try:
-                return urllib.request.urlopen(url)  # noqa: S310
+                return urllib.request.urlopen(url), column  # noqa: S310
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     continue
                 raise
         raise FileNotFoundError(
-            f"CCAligned data not found for {self.lang}; tried {self._urls}"
+            f"CCAligned data not found for {self.lang}; tried {list(self._url_columns)}"
         )
 
     def __iter__(self) -> Iterator[str]:
-        response = self._open()
+        response, column = self._open()
         decompressor = lzma.LZMADecompressor()
         leftover = b""
         for chunk in iter(lambda: response.read(64 * 1024), b""):
@@ -65,14 +66,14 @@ class CCAligned(StreamingPretrainingDataset):
             for line in lines:
                 parts = line.decode("utf-8", errors="replace").split("\t")
                 if len(parts) >= 2:
-                    tgt_text = parts[1].strip()
+                    tgt_text = parts[column].strip()
                     if tgt_text:
                         yield tgt_text
         # Handle final leftover
         if leftover:
             parts = leftover.decode("utf-8", errors="replace").split("\t")
             if len(parts) >= 2:
-                tgt_text = parts[1].strip()
+                tgt_text = parts[column].strip()
                 if tgt_text:
                     yield tgt_text
         response.close()

@@ -10,8 +10,8 @@ can use. Start with one provider, verify it, then add more providers or optional
 settings as you need them. The field tables cover the complete current dispatch
 configuration, including fields that are accepted but have no effect today.
 
-You will need access to an existing SSH machine, SLURM cluster, or Kubernetes
-cluster with Volcano. Have the relevant filesystem paths, hardware capacity,
+You will need access to an existing SSH machine, SLURM cluster, Kubernetes
+cluster with Volcano, or TPU managed instance group. Have the relevant filesystem paths, hardware capacity,
 and account or queue information ready. Run the local commands below from your
 theseus checkout.
 
@@ -50,7 +50,7 @@ copy of either mapping.
 | Top-level field | Default | What to put here |
 | --- | --- | --- |
 | `clusters` | `{}` | Named filesystem configurations. Each host refers to one of these names. |
-| `hosts` | `{}` | Named compute providers: one SSH machine, one SLURM login endpoint, or one Volcano pool per entry. |
+| `hosts` | `{}` | Named compute providers: one SSH machine, one SLURM login endpoint, one Volcano pool, or one TPU slice per entry. |
 | `priority` | `[]` | Host entry names in the order you want the solver to try them. Unlisted hosts are tried afterward in YAML insertion order. |
 | `gres_mapping` | `{}` | theseus chip keys mapped to your SLURM GPU type strings. Required for the GPU types you want to allocate through SLURM. |
 | `mount` | `null` | Accepted legacy top-level field; the current providers do not use it. Configure JuiceFS under `clusters.<name>.mount` instead. |
@@ -92,6 +92,14 @@ may be local to each compute node when `share` and `log` are set separately.
 For Volcano, paths refer to the container's filesystem; the publication
 location must be inside its mounted PVC.
 
+!!! warning "Multiple writers and multinode jobs"
+    Set `clusters.<name>.metadata` to a ClickHouse HTTP(S) connection string
+    before running concurrent jobs or multinode training against the same root.
+    The default embedded chDB database allows only one open connection; putting
+    it on a shared filesystem does not enable multiple writers. All workers
+    must reach the same metadata server. Follow [Metadata Store](metadata-store.md)
+    to configure it in `~/.theseus.yaml`.
+
 | Cluster field | Default | How to choose it |
 | --- | --- | --- |
 | `root` | Required | Persistent theseus root on the worker. Also the mount point if this cluster requests JuiceFS. |
@@ -100,7 +108,8 @@ location must be inside its mounted PVC.
 | `data` | `<root>/data` | Override the cluster's dataset directory. |
 | `checkpoints` | `<root>/checkpoints` | Override the cluster's checkpoint-directory property. Object-store checkpoints can instead live as blobs under `objects`; changing this does not relocate existing blobs. |
 | `results` | `<root>/results` | Override the cluster's results directory. |
-| `objects` | `<root>/objects` | Object-store directory containing scalar metadata and blobs, including saved checkpoint configuration. Keep it accessible wherever you query or restore runs. |
+| `objects` | `<root>/objects` | Blob directory tree, including saved checkpoint configuration. Keep it accessible wherever you save or restore runs. |
+| `metadata` | `<root>/objects/values/v2` | ClickHouse HTTP(S) connection string or persistent chDB directory on the worker. Use a server for concurrent processes. See [Metadata Store](metadata-store.md). |
 | `status` | `<root>/status` | Override the cluster's status directory. |
 | `share` | `<work>/.dispatch` | Base directory where the provider publishes dispatch files. For Volcano, `pvc_codedrop_path` can override it. |
 | `mount` | `null` | JuiceFS metadata URL. Omit it when storage is already provided without a bootstrap-managed JuiceFS mount. |
@@ -191,7 +200,8 @@ Direct SSH selects one machine and checks GPU memory use as an availability
 heuristic. It is not a reservation scheduler, and it does not enforce CPU or
 RAM requests. Its GPU inspection uses `nvidia-smi`; a chip appearing in the
 registry does not imply this provider can discover it through another
-accelerator's tooling.
+accelerator's tooling. The worker's `CUDA_VISIBLE_DEVICES` is set to the UUIDs
+of the free matching GPUs chosen at solve time, replacing any value from `env`.
 
 ### Option B: a SLURM cluster
 
@@ -414,6 +424,35 @@ for fields such as `key`, `operator`, `value`, `effect`, and optional
 `tolerationSeconds`. See [Submit to Volcano / Kubernetes](../volcano.md) for running
 and inspecting an allocation.
 
+### Option D — a Compute Engine TPU slice
+
+Use an existing zonal managed instance group (MIG) dedicated to one job at a
+time. Authenticate `gcloud` locally and verify that `gcloud compute ssh` and
+`gcloud compute scp` can reach each VM. Workers need access to the same root
+and network connectivity within the slice.
+
+```yaml
+hosts:
+  training:
+    type: tpu
+    cluster: lab
+    project: example-project
+    zone: us-east5-a
+    mig: training-slice
+    chips: {tpu-v6e: 16}
+```
+
+Set `chips` to one family and the total across the slice. This example
+requires four running VMs with four chips each. The solver uses the whole
+slice even when a job requests fewer chips. It checks MIG readiness and
+assumes the slice is idle. It skips CPU requests. The default dependency
+group is `tpu`.
+
+JAX discovers process ranks and the coordinator from TPU metadata. Theseus
+uses VM name order for log indices and copies the bootstrap and
+dispatch to each VM before starting any process. A run handle tracks the
+original VM names, bootstrap paths and PIDs until every process exits.
+
 ## 4. Choose the worker environment
 
 Each provider has its own `uv_groups` and `env`. They belong under the host
@@ -435,7 +474,7 @@ The hardware groups `cpu`, `cuda12`, `cuda13`, and `tpu` are mutually exclusive.
 A group installs dependencies; it does not provision that accelerator or make a
 provider capable of discovering it.
 
-For a CPU-only request (`submit -n 0`), the providers replace any hardware group
+For a CPU-only request (`submit -n 0`), CPU-capable providers replace any hardware group
 with `cpu`, retain other groups, hide CUDA devices, and set `JAX_PLATFORMS=cpu`.
 This happens even if the host normally runs GPU jobs.
 
@@ -519,3 +558,33 @@ If selection fails, check these in order:
 Once the result matches your intended allocation, use the appropriate
 [SSH/SLURM](../running-remote.md) or [Volcano](../volcano.md) submission guide. Remove
 `--dry-run` only when you are ready for that command to launch work.
+
+## Monitoring a submitted run
+
+A successful `DispatchSpec.launch(config)` returns a `ShipResult` with a
+`run_handle`. Its `job_ids` remain available for display. A failed submission
+returns no handle. Save the handle as JSON to check the same run after a
+restart without submitting it again.
+
+```python
+from theseus.execute.provider import RunHandle
+
+result = dispatch.launch(config)
+if result.run_handle is None:
+    raise RuntimeError(result.remote.stderr)
+saved = result.run_handle.model_dump_json()
+
+handle = RunHandle.restore(saved)
+active = handle.exists()
+```
+
+`exists()` includes pending and running work. A false result says the run
+is no longer active. Check the execution logs for the outcome.
+`terminate()` returns true when cancellation was requested and false if
+the run was already gone. Cancellation can be asynchronous. Both methods
+raise on transport errors, so callers can retry an inconclusive observation.
+
+SSH checks the bootstrap PID and command line, SLURM checks the job ID
+and name, and Volcano checks the Kubernetes job UID. Restore handles only
+from trusted storage. The same SSH aliases and Kubernetes configuration
+must still resolve to the original destinations.

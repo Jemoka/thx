@@ -30,6 +30,9 @@ class Cluster(BaseModel):
     results: Optional[str] = None  # results directory (defaults to {root}/results)
     status: Optional[str] = None  # status directory (defaults to {root}/status)
     objects: Optional[str] = None  # object store (defaults to {root}/objects)
+    metadata: Optional[str] = (
+        None  # chDB path or ClickHouse DSN; defaults to objects/values/v2
+    )
 
     # These launch settings travel in DispatchSpec so a remote bootstrap never
     # needs to consult the dispatching machine's local cluster inventory.
@@ -92,6 +95,8 @@ class Cluster(BaseModel):
 
 class ClusterMachine(BaseModel):
     name: str
+    # A provider can resolve to several concrete VMs in a single dispatch.
+    instance: str | None = Field(default=None, exclude_if=lambda value: value is None)
     cluster: Cluster
     resources: dict[Chip, int]
 
@@ -212,7 +217,9 @@ def match(name: str) -> Optional[Chip]:
     return best_chip
 
 
-def local(root_dir: str, work_dir: str) -> HardwareResult:
+def local(
+    root_dir: str, work_dir: str, *, metadata: str | None = None
+) -> HardwareResult:
     """
     Detect hardware using JAX device information.
     Creates one ClusterMachine per host, with host index matching jax.process_index().
@@ -248,7 +255,10 @@ def local(root_dir: str, work_dir: str) -> HardwareResult:
                     candidate
                     for key, candidate in SUPPORTED_CHIPS.items()
                     if key.startswith("tpu-")
-                    and key.removeprefix("tpu-") in device_kind_lower
+                    and (
+                        candidate.display_name.lower() == device_kind_lower
+                        or key.removeprefix("tpu-") in device_kind_lower
+                    )
                 ),
                 Chip(
                     name=f"tpu-{device_kind_lower.replace(' ', '-')}",
@@ -300,7 +310,7 @@ def local(root_dir: str, work_dir: str) -> HardwareResult:
         total_chips = len(devices)
 
     # Create cluster (paths assumed identical across hosts)
-    cluster = Cluster(name="local", root=root_dir, work=work_dir)
+    cluster = Cluster(name="local", root=root_dir, work=work_dir, metadata=metadata)
 
     # Get current host's actual hostname
     current_process_idx = jax.process_index()

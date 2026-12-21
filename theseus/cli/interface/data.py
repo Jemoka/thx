@@ -100,6 +100,7 @@ class RunData:
         """Read a coherent replacement snapshot without mutating this run."""
         raw_rows = (
             store.query()
+            .local()
             .name(self.name)
             .nonce(self.nonce)
             .select(return_nodes=True, raw=True)
@@ -127,7 +128,12 @@ class RunData:
         checkpoints = frozenset(
             node.seq
             for node in (
-                store.query().name(self.name).nonce(self.nonce).checkpoint().all()
+                store.query()
+                .local()
+                .name(self.name)
+                .nonce(self.nonce)
+                .checkpoint()
+                .all()
             )
         )
         return RunSnapshot(

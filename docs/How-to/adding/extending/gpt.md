@@ -39,6 +39,34 @@ Preserve that contract for the default trainer. Forward padding masks and
 Set your trainer's `MODEL` to your subclass; models have no registration decorator.
 The examples below override one stage at a time.
 
+## Positional inputs
+
+GPT uses RoPE when `architecture/rope` is true. With RoPE off, it adds a
+learned absolute input table when `architecture/nope` is false (the default).
+Set `architecture/rope: false` and `architecture/nope: true` for token embeddings
+only. NoPE skips learned table allocation and addition; causal masks still apply.
+Enabling both NoPE and RoPE raises an assertion. Thoughtbubbles and Scratchbubbles
+inherit the same switch.
+
+Set `architecture/rope: false`, `architecture/nope: false` and
+`architecture/sinusoidal_positions: true` for fixed Vaswani et al. (2017,
+[section 3.5](https://arxiv.org/html/1706.03762v7#S3.SS5)) encodings:
+`PE[p, 2i] = sin(p / base**(2i / n_embd))` and
+`PE[p, 2i+1] = cos(p / base**(2i / n_embd))`.
+`architecture/sinusoidal_base` defaults to 10000. The fixed encoding allocates
+no parameter table, computes phases in FP32, and casts to the residual dtype
+before addition. Odd widths retain a final sine channel. RoPE, NoPE and
+sinusoidal positions are mutually exclusive; all false retains learned positions.
+
+`setup_positions()` and `embed_positions(x, padding_mask=None)` are shared GPT
+methods used by GPT and Thoughtbubbles (including Scratchbubbles). Models that
+override setup or token embedding can call these methods to reuse the same
+positional policy. Real tokens start at position zero under left padding.
+Positions are added once at input; fork copies retain source positional content.
+This option changes the positional encoding only: token embeddings retain their
+existing scale, without the original Transformer's separate square-root-width
+rescaling. Defaults and learned-position parameter paths remain unchanged.
+
 ## Scale embeddings
 
 Keep token lookup, positional embeddings, and dropout; scale their result.

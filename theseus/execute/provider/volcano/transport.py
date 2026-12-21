@@ -16,6 +16,53 @@ from theseus.execute.provider.volcano.config import VolcanoConfig
 from theseus.execute.provider.volcano.manifest import manifest
 
 
+def kubectl(
+    *args: str,
+    namespace: str,
+    context: str | None,
+    kubeconfig: str | None,
+    data: bytes | None = None,
+    timeout: float = 30.0,
+) -> RunResult:
+    command = ["kubectl", "--namespace", namespace]
+    if kubeconfig:
+        command.extend(("--kubeconfig", kubeconfig))
+    if context:
+        command.extend(("--context", context))
+    started = monotonic()
+    # Omit payloads and shell commands that may contain configuration.
+    operation = args[0] if args else "version"
+    logger.debug(
+        "KUBECTL | {} in namespace {} (timeout {}s)",
+        operation,
+        namespace,
+        timeout,
+    )
+    try:
+        result = subprocess.run(
+            [*command, *args], input=data, capture_output=True, timeout=timeout
+        )
+        logger.debug(
+            "KUBECTL | {} exited {} after {:.1f}s",
+            operation,
+            result.returncode,
+            monotonic() - started,
+        )
+        return RunResult(
+            result.returncode,
+            result.stdout.decode(errors="replace"),
+            result.stderr.decode(errors="replace"),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.debug(
+            "KUBECTL | {} failed after {:.1f}s ({})",
+            operation,
+            monotonic() - started,
+            type(error).__name__,
+        )
+        return RunResult(-1, "", str(error))
+
+
 @dataclass(frozen=True)
 class Kubernetes:
     """Run kubectl against one explicitly configured namespace."""
@@ -25,43 +72,14 @@ class Kubernetes:
     def run(
         self, *args: str, data: bytes | None = None, timeout: float = 30.0
     ) -> RunResult:
-        command = ["kubectl", "--namespace", self.host.namespace]
-        if self.host.kubeconfig:
-            command.extend(("--kubeconfig", self.host.kubeconfig))
-        if self.host.context:
-            command.extend(("--context", self.host.context))
-        started = monotonic()
-        # Omit payloads and shell commands that may contain configuration.
-        operation = args[0] if args else "version"
-        logger.debug(
-            "KUBECTL | {} in namespace {} (timeout {}s)",
-            operation,
-            self.host.namespace,
-            timeout,
+        return kubectl(
+            *args,
+            namespace=self.host.namespace,
+            context=self.host.context,
+            kubeconfig=self.host.kubeconfig,
+            data=data,
+            timeout=timeout,
         )
-        try:
-            result = subprocess.run(
-                [*command, *args], input=data, capture_output=True, timeout=timeout
-            )
-            logger.debug(
-                "KUBECTL | {} exited {} after {:.1f}s",
-                operation,
-                result.returncode,
-                monotonic() - started,
-            )
-            return RunResult(
-                result.returncode,
-                result.stdout.decode(errors="replace"),
-                result.stderr.decode(errors="replace"),
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            logger.debug(
-                "KUBECTL | {} failed after {:.1f}s ({})",
-                operation,
-                monotonic() - started,
-                type(error).__name__,
-            )
-            return RunResult(-1, "", str(error))
 
     def publish(
         self, directory: str, files: dict[str, str], timeout: float = 120.0

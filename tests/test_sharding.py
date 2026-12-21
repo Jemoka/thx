@@ -57,9 +57,15 @@ class TinyModel(Module):
 @pytest.fixture
 def trainer_factory():
     def create(
-        policy, optimizer="adamw", rows=8, columns=8, annotated=True, model=None
+        policy,
+        optimizer="adamw",
+        rows=8,
+        columns=8,
+        annotated=True,
+        model=None,
+        kind=BaseTrainer,
     ):
-        trainer = object.__new__(BaseTrainer)
+        trainer = object.__new__(kind)
         trainer.model = (
             model
             if model is not None
@@ -324,7 +330,7 @@ def test_validation_uses_trainer_sharding_context(trainer_factory, policy):
         data_sharding = NamedSharding(current.mesh, P(None, Axis.BATCH, None))
         batch = jax.device_put(host, data_sharding)
         validate = jax.jit(
-            partial(current.val_step, sharding=current.sharding_context),
+            partial(current.val_step, sharding=current.sharding_context, fsdp=current.spec.topology.shard.fsdp),
             in_shardings=(current.state_sharding, data_sharding),
         )
         compiled = validate.lower(current.state, batch).compile()
@@ -332,6 +338,39 @@ def test_validation_uses_trainer_sharding_context(trainer_factory, policy):
             assert "all-gather" in compiled.as_text().lower()
         results.append(compiled(current.state, batch))
     assert_values(results[1], results[0])
+
+
+@pytest.mark.parametrize("microbatches", [1, 5, 512])
+def test_validation_retains_last_diagnostics_without_stacking(trainer_factory, microbatches):
+    class DiagnosticModel(TinyModel):
+        @nn.compact
+        def __call__(self, x, y=None, padding_mask=None, deterministic=False):
+            self.sow("plots", "pairwise", x[0][:, None] * x[0][None, :])
+            return super().__call__(x, y, padding_mask, deterministic)
+
+    trainer = trainer_factory(ShardingPolicy(zero=False), model=DiagnosticModel())
+    x = np.arange(microbatches * 32, dtype=np.float32).reshape(microbatches, 4, 8) / 64
+    mask = np.ones_like(x, dtype=np.int32)
+    mask[::2, :, 4:] = 0
+    host = {"x": x, "y": np.full_like(x, 0.2), "padding_mask": mask}
+    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
+    validate = partial(trainer.val_step, sharding=trainer.sharding_context)
+    loss_sum, count, diagnostics = jax.jit(validate)(trainer.state, batch)
+    kernel = np.asarray(trainer.state.params["kernel"].value)
+    bias = np.asarray(trainer.state.params["bias"])
+    losses = np.square(x @ kernel + bias - host["y"]).mean(axis=(1, 2))
+    counts = mask.sum(axis=(1, 2))
+    np.testing.assert_allclose(loss_sum, (losses * counts).sum(), rtol=2e-5)
+    assert int(count) == int(counts.sum())
+    np.testing.assert_array_equal(diagnostics["plots"]["pairwise"][0], x[-1, 0, :, None] * x[-1, 0, None, :])
+
+    graph = jax.make_jaxpr(validate)(trainer.state, batch).jaxpr
+    scans = [eqn for eqn in graph.eqns if eqn.primitive.name == "scan"]
+    assert scans
+    assert all(
+        variable.aval.shape != (microbatches, 8, 8)
+        for scan in scans for variable in scan.outvars
+    )
 
 
 def test_compiled_steps_do_not_retain_trainer_and_donate_state(trainer_factory):
@@ -486,3 +525,25 @@ def test_gpt_embedding_storage_and_updates(trainer_factory, policy, activation_c
                 assert moment.sharding.spec == P(
                     Axis.BATCH if policy.zero else None, None
                 )
+
+
+class UnitGradients(BaseTrainer):
+    @classmethod
+    def compute_gradients(cls, state, params, batch, key, accumulate_steps, **kwargs):
+        grads = jax.tree.map(lambda p: jnp.ones_like(p) / accumulate_steps, params)
+        return jnp.zeros([]), grads, {}
+
+
+def test_compute_gradients_override_replaces_backprop(trainer_factory):
+    trainer = trainer_factory(ShardingPolicy(zero=False), "sgd", kind=UnitGradients)
+    before = jax.tree.map(np.asarray, trainer.state.params)
+    host = {
+        "x": np.arange(64, dtype=np.float32).reshape(2, 4, 8) / 64,
+        "y": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
+        "padding_mask": np.ones((2, 4, 8), dtype=np.int32),
+    }
+    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
+    step = trainer._make_train_step()
+    trainer.state, *_ = step(trainer.state, batch, jax.random.PRNGKey(9), 2)
+    # 2 micro-batches of 1/S unit grads sum to 1, so SGD moves each weight by -lr.
+    assert_values(trainer.state.params, jax.tree.map(lambda p: p - 0.001, before))

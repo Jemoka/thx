@@ -12,7 +12,7 @@ from theseus.cli.interface.plot_math import (
     ticks,
     twema,
 )
-from theseus.store import ObjectStore
+from theseus.store import ObjectReader, ObjectStore
 
 
 @pytest.fixture(autouse=True)
@@ -183,6 +183,19 @@ def test_run_data_retains_execution_ids_for_logs(tmp_path):
     node = Node(name="alpha.group.train", nonce="abcdef")
     data_store.value(node, {"loss": 1.0})
     data_store.close()
-    data = RunData(data_store, node.name, node.nonce)
+    other = tmp_path / "other"
+    other.mkdir()
+    foreign = ObjectStore.local(other, metadata=data_store._metadata)
+    foreign.execution_id = "dispatch2"
+    foreign.value(node, {"loss": 2.0, "_x_checkpoint": True})
+    foreign.close()
+
+    reader = ObjectReader.local(tmp_path)
+    try:
+        data = RunData(reader, node.name, node.nonce)
+    finally:
+        reader.close()
+    assert not data.checkpoints
+    assert data.rows[node.seq][1]["loss"] == 1.0
     assert data.executions == ("dispatch1",)
     assert "_x_execution" not in data.scalar_keys

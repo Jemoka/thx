@@ -57,12 +57,14 @@ Selection and lifecycle:
     Queries default to ascending sequence order; branch()/resume() take the last
     match (highest seq). Use latest() for the most recently written checkpoint,
     or sort(...) to override the order. branch()/resume()
-    replace q.config with its saved configuration. Missing saved config raises
+    merge saved configuration into q.config, overriding overlaps while keeping
+    extra keys. Missing saved config raises
     immediately, leaving the previous selection/config intact. Select before
     create(), and make config edits AFTER selection, before job construction.
 
-    build(job, name) configures a fresh session and clears base/resume selection.
-    To use an explicit class with a checkpoint, build it first, then select.
+    build(job, name) preserves base/resume selection and existing config values,
+    adding the class's missing defaults. Explicit config overrides take precedence.
+    An explicit class can be built before or after checkpoint selection.
     build(job=None) requires a selected node and calls RestoreableJob.from_node
     with q.config plus any explicit config overrides. Resume restores saved job
     identity; branch accepts a new name/project/group (default name: "local").
@@ -73,7 +75,7 @@ Selection and lifecycle:
     subsequent setup calls preserve prepared state.
     Config edits after construction do
     not reconfigure the instance. Repeating identical build() arguments preserves
-    the session; changed arguments replace it.
+    the instance; changed arguments finish it while preserving selection/config.
 
     q.shard(tp=2, fsdp=False, zero=True) configures the next job before create().
 
@@ -88,8 +90,9 @@ Selection and lifecycle:
         # uv run theseus submit experiment train.yaml
 
     init(root) opens the same session without a context manager; call close()
-    afterward. close() finishes the live job and restores the prior config
-    context. Root defaults to $THESEUS_ROOT or ".". Queries need no active job.
+    afterward. close() finishes the live job, clears selection/config/sharding,
+    and restores the prior config context. Root defaults to $THESEUS_ROOT or ".".
+    Queries need no active job.
 """
 
 from __future__ import annotations
@@ -106,7 +109,7 @@ from theseus.config import build, _current_config
 from theseus.execute.combobulator import Combobulation, Step
 from theseus.job import RestoreableJob
 from theseus.registry import JOBS
-from theseus.store import ObjectReader, QueryBuilder
+from theseus.store import ObjectReader, ObjectStore, QueryBuilder
 
 
 if TYPE_CHECKING:
@@ -116,9 +119,16 @@ if TYPE_CHECKING:
 class QuickJob:
     """Query a root and optionally configure and run one active job."""
 
-    def __init__(self, root_dir: str | Path | None = None) -> None:
+    def __init__(
+        self, root_dir: str | Path | None = None, *, metadata_cnx: str | None = None
+    ) -> None:
         self._root_dir = str(root_dir or os.environ.get("THESEUS_ROOT") or ".")
-        self._store = ObjectReader.local(self._root_dir)
+        self._metadata_cnx = (
+            metadata_cnx
+            if metadata_cnx is not None
+            else os.environ.get("THESEUS_METADATA")
+        )
+        self._store = ObjectStore.local(self._root_dir, metadata=self._metadata_cnx)
         self._instance: Any = None
         self._config: DictConfig | None = None
         self._config_token: Token[Any] | None = None
@@ -139,8 +149,9 @@ class QuickJob:
     ) -> QuickJob:
         """Configure a job; identical arguments preserve the active session.
 
-        New builds clear branch/resume selection but leave existing queries intact. Select a base
-        after building. Argument comparison uses a detached snapshot of supplied
+        Builds preserve selection, queries, and existing config values, adding
+        missing defaults. Explicit config overrides win. Argument comparison uses
+        a detached snapshot of supplied
         overrides, so editing ``q.config`` does not rebuild the job.
 
         Omit job after branch()/resume() to construct the saved job immediately.
@@ -172,19 +183,20 @@ class QuickJob:
                 project=project,
                 group=group,
                 shard=self._sharding,
+                metadata=self._metadata_cnx,
             )
             runtime_cfg = OmegaConf.merge(
-                self.config, config if config is not None else {}
+                OmegaConf.to_container(self.config, resolve=False),
+                config if config is not None else {},
             )
             instance: RestoreableJob[Any]
+            self._store.close()
             instance, cfg = RestoreableJob.from_node(
                 self.base, spec, runtime_cfg=runtime_cfg, resume=self._resume
             )
-            self.close()
+            self._replace_config(cfg)
             self._instance = instance
             self._job_cls = type(instance)
-            self._config = cfg
-            self._config_token = _current_config.set(cast(OmegaConf, cfg))
             self._build_args = args
             return self
 
@@ -216,21 +228,24 @@ class QuickJob:
                 *(components if isinstance(components, (list, tuple)) else [components])
             ),
         )
-        if config is not None:
-            with open_dict(cfg):
-                cfg = cast("DictConfig", OmegaConf.merge(cfg, config))
-            OmegaConf.set_struct(cfg, True)
+        with open_dict(cfg):
+            cfg = cast(
+                "DictConfig",
+                OmegaConf.merge(
+                    cfg,
+                    OmegaConf.to_container(self._config, resolve=False)
+                    if self._config is not None
+                    else {},
+                    config if config is not None else {},
+                ),
+            )
+        OmegaConf.set_struct(cfg, True)
 
-        self.close()
+        self._replace_config(cfg)
         self._job_cls = job_cls
         self._name = name
         self._project = project
         self._group = group
-        self._instance = None
-        self.base = None
-        self._resume = False
-        self._config = cfg
-        self._config_token = _current_config.set(cast(OmegaConf, cfg))
         self._build_args = args
         return self
 
@@ -243,17 +258,32 @@ class QuickJob:
             )
         return self._config
 
-    def close(self) -> None:
-        """Finish the active job's resources and restore the prior config context."""
+    def _replace_config(self, cfg: DictConfig) -> None:
+        """Release the previous instance and install config without resetting selection."""
+        if self._instance is not None:
+            self._instance.finish()
+            self._instance = None
         if self._config_token is not None:
-            try:
-                if self._instance is not None:
-                    self._instance.finish()
-            finally:
+            _current_config.reset(self._config_token)
+        self._config = cfg
+        self._config_token = _current_config.set(cast(OmegaConf, cfg))
+
+    def close(self) -> None:
+        """Finish the live job, reset the session, and restore the prior config context."""
+        try:
+            if self._instance is not None:
+                self._instance.finish()
+        finally:
+            if self._config_token is not None:
                 _current_config.reset(self._config_token)
-                self._config_token = None
-                self._config = None
-                self._build_args = None
+            self._config_token = None
+            self._config = None
+            self._build_args = None
+            self._instance = None
+            self.base = None
+            self._resume = False
+            self._sharding = ShardingPolicy()
+            self._store.close()
 
     #### job execution ####
 
@@ -308,6 +338,7 @@ class QuickJob:
         if self._config is None or self._build_args is None:
             raise RuntimeError("Call build(job, name) before creating the job.")
         if self._instance is None:
+            self._store.close()
             self._instance = self._job_cls.local(
                 self._root_dir,
                 base=self.base,
@@ -315,6 +346,7 @@ class QuickJob:
                 project=self._project,
                 group=self._group,
                 shard=self._sharding,
+                metadata=self._metadata_cnx,
             )
             self._instance._resume_required = self._resume
         self._instance.setup(resume=self._resume)
@@ -329,7 +361,9 @@ class QuickJob:
         or resume() before create(). Selection loads checkpoint configuration;
         call build() without a job to construct the saved job after editing it.
         """
-        return QuickQuery(self, self._store)
+        store = getattr(self._instance, "store", self._store)
+        store.start()
+        return QuickQuery(self, store)
 
     def __call__(self) -> Any:
         """Create and run the job with the selected resume mode."""
@@ -355,43 +389,54 @@ class QuickQuery(QueryBuilder):
     def _select(self, resume: bool) -> QuickJob:
         if self.quick_job._instance is not None:
             raise RuntimeError("Select a base before creating the job.")
-        nodes = self.all()
+        nodes = self.local().all()
         if not nodes:
             raise LookupError("No nodes matched the quick job query.")
         node = nodes[-1]
-        values = self.store.query().node(node).select(keys=["blob"])
+        values = self.store.query().local().node(node).select(keys=["blob"])
         blob = values[0].get("blob") if values else None
         if not isinstance(blob, Path) or not (blob / "config.yaml").is_file():
             raise ValueError(f"No saved configuration for node={node.serialize()}")
         cfg = OmegaConf.load(blob / "config.yaml")
         if not isinstance(cfg, DictConfig):
             raise ValueError("Checkpoint configuration must be a mapping")
+        if self.quick_job._config is not None:
+            cfg = cast(
+                DictConfig,
+                OmegaConf.merge(
+                    OmegaConf.to_container(self.quick_job._config, resolve=False), cfg
+                ),
+            )
         OmegaConf.set_struct(cfg, True)
 
         # Validate the checkpoint before replacing the active configuration.
-        if self.quick_job._config_token is not None:
-            _current_config.reset(self.quick_job._config_token)
-        self.quick_job._config = cfg
-        self.quick_job._config_token = _current_config.set(cast(OmegaConf, cfg))
+        self.quick_job._replace_config(cfg)
         self.quick_job.base = node
         self.quick_job._resume = resume
         return self.quick_job
 
 
 @contextmanager
-def quick(root_dir: str | Path | None = None) -> Generator[QuickJob, None, None]:
+def quick(
+    root_dir: str | Path | None = None, *, metadata_cnx: str | None = None
+) -> Generator[QuickJob, None, None]:
     """Open a query/run session and close its active job on context exit."""
-    session = init(root_dir)
+    session = init(root_dir, metadata_cnx=metadata_cnx)
     try:
         yield session
     finally:
         session.close()
 
 
-def init(root_dir: str | Path | None = None) -> QuickJob:
+def init(
+    root_dir: str | Path | None = None, *, metadata_cnx: str | None = None
+) -> QuickJob:
     """Open a session at root_dir, defaulting to $THESEUS_ROOT or ".".
 
+    metadata_cnx selects a chDB directory or ClickHouse HTTP(S) connection.
+    Omission reads $THESEUS_METADATA, then defaults to objects/values/v2 under
+    the root. An explicit empty string selects the root-local default.
     Queries are available immediately. Call build(job, name, ...) before editing
     config or executing a job, and close() when finished.
     """
-    return QuickJob(root_dir)
+    return QuickJob(root_dir, metadata_cnx=metadata_cnx)

@@ -10,6 +10,8 @@ from theseus.execute.config import ClusterConfig, DispatchConfig
 from theseus.execute.dispatch import DispatchSpec
 from theseus.execute.provider import (
     PartitionConfig,
+    SSHRunHandle,
+    SlurmRunHandle,
     ShipResult,
     SlurmConfig,
     SlurmProvider,
@@ -180,6 +182,9 @@ def test_ssh_ship_publishes_and_launches_one_machine(
 
     assert result.ok
     assert result.job_ids == ("100",)
+    assert result.run_handle == SSHRunHandle(
+        host="first.example", pid=100, bootstrap=result.bootstrap, dispatch=result.dispatch
+    )
     assert result.directory == "/cluster/share/project/group/run/abc123"
     assert result.logs == ("/cluster/log/project-group-run-abc123.0.log",)
     assert published == [
@@ -246,6 +251,7 @@ def test_ssh_ship_preserves_an_unverified_launch_error(
     result = SSHProvider("plain", config.hosts["plain"]).ship(spec, config)
 
     assert not result.ok
+    assert result.run_handle is None
     assert result.remote.stderr == "flock failed"
 
 
@@ -307,6 +313,9 @@ def test_slurm_ship_renders_ranked_launch_without_scheduler_logs(
 
     assert result.ok
     assert result.job_ids == ("9012",)
+    assert isinstance(result.run_handle, SlurmRunHandle)
+    assert result.run_handle.job_id == 9012
+    assert result.run_handle.job_name == "project-group-run-abc123"
     wrapper = staged["submit.sbatch"]
     assert "#SBATCH --nodes=2" in wrapper
     assert "#SBATCH --ntasks=2" in wrapper
@@ -353,3 +362,124 @@ def test_slurm_uses_execution_resource_requirements(tmp_path, memory, expected):
     # Site policy can adjust this without updating SLURM_TRES_PER_TASK.
     assert '--cpus-per-task="${SLURM_CPUS_PER_TASK}"' in script
     assert "#SBATCH --gres=gpu:h100:4" in script
+
+
+@pytest.fixture
+def tpu_slice(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from theseus.execute.provider.tpu import provider
+
+    config = tmp_path / "dispatch.yaml"
+    config.write_text("""
+clusters:
+  lab: {root: /root, work: /work, log: /logs/attempt}
+hosts:
+  training:
+    type: tpu
+    cluster: lab
+    project: example
+    zone: us-east5-a
+    mig: slice
+    chips: {tpu-v6e: 8}
+""")
+    inventory = DispatchConfig.load(config)
+    spec = dispatch_spec(tmp_path, ("training", 8))
+    spec.hardware = None
+    records = [dict(instance=f"instances/{name}", instanceStatus="RUNNING", currentAction="NONE")
+               for name in ("vm-b", "vm-a")]
+    calls = []
+    failures = set()
+
+    def gcloud(argv, **kwargs):
+        assert argv[:2] == ["gcloud", "compute"]
+        assert "--project=example" in argv and "--zone=us-east5-a" in argv
+        if argv[2] == "instance-groups":
+            assert argv[3:6] == ["managed", "list-instances", "slice"]
+            calls.append(("list", "", ""))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(records), "")
+        if argv[2] == "scp":
+            worker = argv[5].split(":")[0]
+            staged = Path(argv[4])
+            assert (staged / "bootstrap.sh").read_text() == "bootstrap"
+            assert (staged / "dispatch.json").read_text() == spec.model_dump_json()
+            op, script, output = "upload", "", ""
+        else:
+            assert argv[2] == "ssh"
+            worker, script = argv[3], kwargs["input"]
+            output = "123" if worker == "vm-a" else "456"
+            if "setsid" in script:
+                op = "start"
+                assert script.startswith(f"export THESEUS_MACHINE_INDEX={int(worker == 'vm-b')}\n")
+            elif "ps -ww" in script:
+                op = "stop" if "kill -TERM" in script else "probe"
+                assert f"-p {output} " in script
+                output = "active" if worker == "vm-a" else "absent"
+            else:
+                assert "cat /tmp/theseus-" in script
+                op = "verify"
+        calls.append((op, worker, script))
+        if (op, worker) in failures:
+            return subprocess.CompletedProcess(argv, 1, "", f"{op} failed")
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(provider, "generate", lambda: "bootstrap")
+    monkeypatch.setattr(subprocess, "run", gcloud)
+    return spec, inventory, records, calls, failures
+
+
+def test_tpu_slice_discovery(tpu_slice):
+    from theseus.execute.solve import solve
+
+    spec, config, records, calls, _ = tpu_slice
+    for constraints in ({"gpus": 0}, {"chips": ("h100",)}, {"gpus": 16}):
+        assert not solve(spec.job.model_copy(update=constraints), config).ok
+    assert not calls
+    records[0]["currentAction"] = "RECREATING"
+    assert not solve(spec.job, config).ok
+    records.pop()
+    assert not solve(spec.job, config).ok
+
+
+def test_tpu_gang_launch_and_restored_handle(tpu_slice):
+    from theseus.execute.provider import RunHandle
+    from theseus.execute.solve import solve
+
+    spec, config, records, calls, failures = tpu_slice
+    spec.hardware = solve(spec.job, config).result
+    assert spec.hardware.total_chips == 8
+    assert [m.instance for m in spec.hardware.hosts] == ["vm-a", "vm-b"]
+    for machine in spec.hardware.hosts:
+        assert machine.resources == {SUPPORTED_CHIPS["tpu-v6e"]: 4}
+        assert machine.uv_groups == ["tpu"]
+        assert machine.env == {}
+        machine.env["CUSTOM"] = "override"
+    failures.add(("start", "vm-b"))
+    result = spec.launch(config)
+    assert result.ok and result.job_ids == ("123", "456")
+    assert [op for op, _, _ in calls] == ["list", "upload", "upload", "start", "start", "verify", "verify"]
+    assert result.logs == tuple(f"/logs/attempt/project-group-run-abc123.{i}.log" for i in range(2))
+    records.clear()
+    restored = RunHandle.restore(result.run_handle.model_dump_json())
+    assert restored.exists()
+    assert restored.terminate()
+    assert {worker for op, worker, _ in calls if op == "stop"} == {"vm-a", "vm-b"}
+    failures.add(("probe", "vm-b"))
+    with pytest.raises(RuntimeError, match="probe failed"):
+        restored.exists()
+
+
+@pytest.mark.parametrize("failure", ["start", "upload"])
+def test_tpu_partial_failure(tpu_slice, failure):
+    from theseus.execute.solve import solve
+
+    spec, config, _, calls, failures = tpu_slice
+    spec.hardware = solve(spec.job, config).result
+    failures.update({(failure, "vm-b"), ("verify", "vm-b")})
+    result = spec.launch(config)
+    assert not result.ok and result.run_handle is None
+    assert result.remote.stderr == f"{failure} failed"
+    if failure == "upload":
+        assert not any(op == "start" for op, _, _ in calls)
+    else:
+        assert [worker for op, worker, _ in calls if op == "stop"] == ["vm-a"]

@@ -1,4 +1,4 @@
-"""Reported GPU names resolve consistently across hardware discovery paths."""
+"""Reported device names resolve consistently across hardware discovery paths."""
 
 from types import SimpleNamespace
 import subprocess
@@ -38,6 +38,26 @@ def test_match(name: str, key: str | None) -> None:
 )
 def test_catalog_gpu_names(key: str) -> None:
     assert match(SUPPORTED_CHIPS[key].display_name) == SUPPORTED_CHIPS[key]
+
+
+@pytest.mark.parametrize(
+    "name,key",
+    [
+        ("TPU v5 lite", "tpu-v5e"),
+        ("TPU v5", "tpu-v5p"),
+        ("TPU v6 lite", "tpu-v6e"),
+        ("TPU v5e", "tpu-v5e"),
+        ("TPU v5p", "tpu-v5p"),
+        ("TPU v6e", "tpu-v6e"),
+    ],
+)
+def test_local_tpu(name: str, key: str, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    device = SimpleNamespace(platform="tpu", device_kind=name, process_index=0)
+    monkeypatch.setattr(jax, "devices", lambda: [device])
+    monkeypatch.setattr(jax, "process_count", lambda: 1)
+    monkeypatch.setattr(jax, "process_index", lambda: 0)
+
+    assert local(str(tmp_path), "-").chip == SUPPORTED_CHIPS[key]
 
 
 def test_local_falls_back_to_nvidia_smi(

@@ -58,6 +58,7 @@ Override the smallest method that implements your change.
 |---|---|
 | [`batch(slice="train")`](#transform-a-batch) | Retrieve host-side batch data; base returns `x`, `y`, and `padding_mask` |
 | [`forward(state, params, batch, key=None, deterministic=False, intermediates=False)`](#extend-the-forward-pass) | Static method returning `(logits, loss, metadata)` |
+| `compute_gradients(state, params, batch, key, accumulate_steps, *, sharding, activation_checkpointing=False)` | Classmethod returning one micro-batch's `(loss, grads, metadata)`, scaled by 1/S. Base backprops through `forward()`, override it to estimate gradients another way |
 | [`train_step(...)`](#extend-step-metadata) / [`val_step(...)`](#extend-step-metadata) | Classmethods for changing update or validation computation; preserve the reference signatures |
 | [`trace(state, batch, key, *, sharding)`](#change-the-inspection-trace) | Classmethod defining the pure model call used by debugging and analysis |
 
@@ -144,3 +145,21 @@ class DeterministicInspection(MyTrainer):
 For new model children, update the model's `components()` list; the trainer finds
 them through `MODEL.gather()`. Trainer declarations such as `EVALUATION` and
 `OPTIMIZER` contribute their schemas through `BaseTrainer.config()` instead.
+
+## Estimated training FLOPs
+
+`train/flops` records cumulative estimated training arithmetic alongside
+`train/tokens`, including the terminal validation event. Each completed update
+adds `global_batch * model.flops(context) + optimizer.flops_per_param * parameters`.
+The model contract already includes forward and backward work. Accumulation and
+replicas do not multiply the global estimate; optimizer work is counted once.
+
+This estimate excludes evaluation, communication, compilation, rematerialization,
+and operations omitted by a model's FLOP implementation. It does not require a
+known device peak (unlike MFU). If a model has no estimate, a warning identifies
+its fallback approximation of `6 * parameters * tokens`; unknown optimizer work
+is excluded with a warning. Checkpoint metadata preserves accumulated work across
+resumes and phase changes. Older checkpoints without this metadata use completed
+steps times the current per-step estimate, with a warning that the historical
+configuration is unknown. MFU setup remains in `run()` and refreshes only when
+the training state changes type.

@@ -23,8 +23,9 @@ Table includes the numbers theseus uses for MFU calculations.
 | `tpu-v2` | Google TPU v2 | 8 | 45 | — |
 | `tpu-v3` | Google TPU v3 | 16 | 123 | — |
 | `tpu-v4` | Google TPU v4 | 32 | 275 | — |
-| `tpu-v5e` | Google TPU v5e | 16 | 197 | — |
-| `tpu-v5p` | Google TPU v5p | 95 | 459 | — |
+| `tpu-v5e` | TPU v5 lite | 16 | 197 | — |
+| `tpu-v5p` | TPU v5 | 95 | 459 | — |
+| `tpu-v6e` | TPU v6 lite | 32 | 918 | — |
 | `drive-pg199` | Nvidia Drive PG199 | 32 | — | — |
 | `rtx5090` | Nvidia RTX 5090 | 32 | 209.5 | 104.8 |
 

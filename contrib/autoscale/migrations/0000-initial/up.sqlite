@@ -1,0 +1,22 @@
+CREATE TABLE actions (
+    id INTEGER PRIMARY KEY,
+    action TEXT NOT NULL,
+    schedule TEXT UNIQUE,
+    created_at REAL NOT NULL,
+    available_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+
+CREATE INDEX pending_actions ON actions (available_at, id)
+WHERE started_at IS NULL AND finished_at IS NULL;
+
+CREATE TABLE resources (
+    kind TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (kind, identity)
+);

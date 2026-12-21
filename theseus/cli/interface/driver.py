@@ -11,7 +11,6 @@ from typing import Concatenate, ParamSpec, TypeVar
 from nicegui import run, ui
 from nicegui.events import GenericEventArguments
 
-from theseus.cli.interface.cache import ObjectCache
 from theseus.cli.interface.data import RunData, RunKey, RunSnapshot, WorkspaceData
 from theseus.cli.interface.location import Location
 from theseus.cli.interface.log_data import LogFile
@@ -22,6 +21,7 @@ from theseus.cli.interface.run import RunScreen
 from theseus.cli.interface.state import InterfaceState
 from theseus.cli.interface.tree import RunTree
 from theseus.cli.interface.view import ViewScreen
+from theseus.store import ObjectReader
 
 P = ParamSpec("P")
 S = TypeVar("S", bound=Screen)
@@ -30,13 +30,13 @@ S = TypeVar("S", bound=Screen)
 class TheseusInterface:
     def __init__(self, root: Path, logs: Path | None = None) -> None:
         self.client = ui.context.client
+        self.closed = False
         self.restoring = True
         self.initial_location = Location(ui.context.client.request.url.query)
         self.root_path = root
         self.logs_path = logs
         self.state = InterfaceState()
-        self.cache = ObjectCache(root)
-        self.version = -1
+        self.reader = ObjectReader.local(root)
         self.runs: dict[tuple[str, str], int] = {}
         self.loaded: dict[RunKey, RunData] = {}
         self.lock = asyncio.Lock()
@@ -49,11 +49,14 @@ class TheseusInterface:
                 + "</script>"
             )
         self.container = ui.element("main").classes("terminal")
+        self.loading = (
+            ui.label("loading runs…").classes("loading-status").props("role=status")
+        )
         ui.on("terminalkey", self.key)
         ui.on("locationchanged", self.restore_location)
         self.home = self.push_screen(RunTree)
         self.timer = ui.timer(2, self.refresh_data, immediate=False)
-        ui.timer(0.01, self.restore_location, once=True)
+        self.restore_timer = ui.timer(0.01, self.restore_location, once=True)
         ui.context.client.on_delete(self.close)
 
     def push_screen(
@@ -62,6 +65,7 @@ class TheseusInterface:
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> S:
+        self._ensure_open()
         if self.stack:
             self.stack[-1].set_visibility(False)
         with self.container:
@@ -88,6 +92,7 @@ class TheseusInterface:
     async def open_logs(
         self, data: RunData, file_name: str | None = None
     ) -> LogListScreen:
+        self._ensure_open()
         if self.logs_path is None:
             raise ValueError("log browsing is not configured")
         files = await run.io_bound(
@@ -96,6 +101,7 @@ class TheseusInterface:
             RunKey(data.name, data.nonce),
             data.executions,
         )
+        self._ensure_open()
         if files is None:
             raise asyncio.CancelledError
         screen = self.push_screen(LogListScreen, data, self.logs_path, files)
@@ -106,6 +112,7 @@ class TheseusInterface:
 
     async def workspace(self) -> WorkspaceData | None:
         async with self.lock:
+            self._ensure_open()
             for key in self.home.marked:
                 await self._load_run(key)
             return (
@@ -122,8 +129,10 @@ class TheseusInterface:
             )
 
     async def _load_run(self, key: RunKey) -> RunData:
+        self._ensure_open()
         if key not in self.loaded:
-            data = await run.io_bound(RunData, self.cache.reader, key.name, key.nonce)
+            data = await run.io_bound(RunData, self.reader, key.name, key.nonce)
+            self._ensure_open()
             if data is None:
                 raise asyncio.CancelledError
             self.loaded[key] = data
@@ -131,42 +140,41 @@ class TheseusInterface:
 
     def read_data(
         self,
-    ) -> (
-        tuple[int, dict[tuple[str, str], int], list[tuple[RunData, RunSnapshot]]] | None
-    ):
-        version = self.cache.poll()
-        if version == self.version:
-            return None
+    ) -> tuple[dict[tuple[str, str], int], list[tuple[RunData, RunSnapshot]]]:
         runs: dict[tuple[str, str], int] = {}
-        for node, values in self.cache.reader.query().select(
-            return_nodes=True, raw=True, keys=["_x_write"]
+        for node, values in (
+            self.reader.query()
+            .local()
+            .select(return_nodes=True, raw=True, keys=["_x_write"])
         ):
             modified = values.get("_x_write")
             if isinstance(modified, (float, int, str)):
                 key = (node.name, node.nonce)
                 runs[key] = max(runs.get(key, 0), int(modified))
         return (
-            version,
             runs,
-            [(data, data.read(self.cache.reader)) for data in self.loaded.values()],
+            [(data, data.read(self.reader)) for data in self.loaded.values()],
         )
 
     async def refresh_data(self) -> None:
         try:
             async with self.lock:
+                self._ensure_open()
                 result = await run.io_bound(self.read_data)
+                self._ensure_open()
                 if result is None:
                     return
-                self.version, self.runs, snapshots = result
+                self.runs, snapshots = result
                 for data, snapshot in snapshots:
                     data.apply(snapshot)
                 for screen in self.stack:
                     screen.refresh_data()
         except Exception as error:
+            self._ensure_open()
             ui.notify(f"Unable to refresh runs: {error}", type="negative")
 
     def update_location(self, *, replace: bool = False) -> None:
-        if self.restoring:
+        if self.closed or self.restoring:
             return
         url = Location().url(self.stack[-1], self.home)
         method = "replaceState" if replace else "pushState"
@@ -177,6 +185,8 @@ class TheseusInterface:
     async def restore_location(
         self, event: GenericEventArguments | None = None
     ) -> None:
+        self._ensure_open()
+        self.loading.set_visibility(True)
         self.restoring = True
         location = Location(event.args) if event is not None else self.initial_location
         try:
@@ -221,14 +231,26 @@ class TheseusInterface:
                     )
                     self.push_screen(PlotScreen, data, plot, view)
         except (ValueError, TypeError, KeyError, StopIteration) as error:
+            self._ensure_open()
             ui.notify(f"Unable to restore location: {error}", type="negative")
         finally:
             self.restoring = False
+            if not self.closed:
+                self.loading.set_visibility(False)
             self.update_location(replace=True)
 
     def key(self, event: GenericEventArguments) -> None:
         self.stack[-1].key(event.args)
 
+    def _ensure_open(self) -> None:
+        """Stop callbacks that outlive their client's database and UI."""
+        if self.closed:
+            raise asyncio.CancelledError
+
     def close(self) -> None:
-        self.timer.cancel()
+        if self.closed:
+            return
+        self.closed = True
+        self.timer.cancel(with_current_invocation=True)
+        self.restore_timer.cancel(with_current_invocation=True)
         self.state.close()

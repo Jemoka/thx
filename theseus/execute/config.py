@@ -12,6 +12,7 @@ from theseus.execute.provider import (
     PartitionConfig,
     SlurmConfig,
     SSHConfig,
+    TPUConfig,
     VolcanoConfig,
 )
 
@@ -29,6 +30,7 @@ class ClusterConfig:
     checkpoints: str | None = None
     results: str | None = None
     objects: str | None = None
+    metadata: str | None = None
     status: str | None = None
     share: str | None = None
     mount: str | None = None
@@ -39,7 +41,7 @@ class ClusterConfig:
 
 @dataclass
 class DispatchConfig:
-    """SSH, SLURM, and Volcano inventory used to solve an execution.
+    """SSH, SLURM, TPU, and Volcano inventory used to solve an execution.
 
     The default loader reads ``$XDG_CONFIG_HOME/theseus/config.yaml`` and
     falls back to the legacy ``~/.theseus.yaml`` location.
@@ -48,7 +50,7 @@ class DispatchConfig:
     mount: str | None = None
     proxy: str | None = None
     clusters: dict[str, ClusterConfig] = field(default_factory=dict)
-    hosts: dict[str, SSHConfig | SlurmConfig | VolcanoConfig] = field(
+    hosts: dict[str, SSHConfig | SlurmConfig | TPUConfig | VolcanoConfig] = field(
         default_factory=dict
     )
     priority: list[str] = field(default_factory=list)
@@ -71,7 +73,7 @@ class DispatchConfig:
                 the legacy home-directory path.
 
         Returns:
-            Parsed SSH, SLURM, and Volcano configuration. Unsupported host types are
+            Parsed SSH, SLURM, TPU, and Volcano configuration. Unsupported host types are
             ignored.
 
         Raises:
@@ -98,7 +100,7 @@ class DispatchConfig:
             name: cls._hydrate(ClusterConfig, values)
             for name, values in raw.get("clusters", {}).items()
         }
-        hosts: dict[str, SSHConfig | SlurmConfig | VolcanoConfig] = {}
+        hosts: dict[str, SSHConfig | SlurmConfig | TPUConfig | VolcanoConfig] = {}
         for name, values in raw.get("hosts", {}).items():
             values = dict(values)
             if values.get("chips") is not None:
@@ -108,6 +110,8 @@ class DispatchConfig:
                 }
             if values.get("type", "plain") == "plain":
                 hosts[name] = cls._hydrate(SSHConfig, values)
+            elif values.get("type") == "tpu":
+                hosts[name] = cls._hydrate(TPUConfig, values)
             elif values.get("type") == "volcano":
                 hosts[name] = cls._hydrate(VolcanoConfig, values)
             elif values.get("type") == "slurm":

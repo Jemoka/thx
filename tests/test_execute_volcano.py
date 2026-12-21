@@ -5,7 +5,7 @@ import pytest
 from theseus.execute.combobulator import Combobulation
 from theseus.execute.config import ClusterConfig, DispatchConfig
 from theseus.execute.dispatch import DispatchSpec
-from theseus.execute.provider import VolcanoConfig, VolcanoProvider
+from theseus.execute.provider import VolcanoConfig, VolcanoProvider, VolcanoRunHandle
 from theseus.execute.provider.utils import RunResult
 from theseus.execute.provider.volcano.manifest import manifest
 from theseus.execute.provider.volcano.transport import Kubernetes
@@ -40,6 +40,9 @@ def test_volcano_launch_uses_execution_resources_and_rank(inventory, monkeypatch
 
     def run(self, *args, **kwargs):
         commands.append((args, kwargs))
+        if args[0] == "create":
+            assert args[-1] == "jsonpath={.metadata.uid}"
+            return RunResult(0, "created-uid", "")
         return RunResult(0, '{"status":{"state":"Open"}}', "")
 
     monkeypatch.setattr(Kubernetes, "run", run)
@@ -52,6 +55,9 @@ def test_volcano_launch_uses_execution_resources_and_rank(inventory, monkeypatch
     shipped = spec.launch(inventory)
     assert shipped.ok
     job = json.loads(commands[-1][1]["data"])
+    assert isinstance(shipped.run_handle, VolcanoRunHandle)
+    assert shipped.run_handle.name == job["metadata"]["name"]
+    assert shipped.run_handle.uid == "created-uid"
     task = job["spec"]["tasks"][0]
     pod = task["template"]["spec"]
     container = pod["containers"][0]
@@ -93,6 +99,7 @@ def test_volcano_repeated_launch_checks_manifest(inventory, monkeypatch, same_ma
     def run(self, *args, **kwargs):
         if args[0] == "create":
             existing.update(json.loads(kwargs["data"]))
+            existing["metadata"]["uid"] = "original-uid"
             if not same_manifest:
                 existing["metadata"]["annotations"]["theseus.dev/dispatch-sha256"] = "different"
             return RunResult(1, "", "AlreadyExists")
@@ -111,7 +118,10 @@ def test_volcano_repeated_launch_checks_manifest(inventory, monkeypatch, same_ma
     )
     result = dispatch.launch(inventory)
     assert result.ok is same_manifest
-    if not same_manifest:
+    assert (result.run_handle is not None) is same_manifest
+    if same_manifest:
+        assert result.run_handle.uid == "original-uid"
+    else:
         assert result.remote.stderr == "AlreadyExists"
 
 

@@ -76,3 +76,34 @@ class TestPG19LengthGen:
             "pg19_32k_ppl",
         ]:
             assert name in EVALUATIONS, f"{name} not registered"
+
+
+class TestCCAligned:
+    """Tests for the CCAligned streaming dataset."""
+
+    @pytest.mark.parametrize(
+        "pair,rows",
+        [
+            ("en_XX-de_DE", b"Hello\tHallo\t1.0\nWorld\tWelt\t0.9"),
+            ("de_DE-en_XX", b"Hallo\tHello\t1.0\nWelt\tWorld\t0.9"),
+        ],
+        ids=["en_XX-de_DE", "de_DE-en_XX"],
+    )
+    def test_yields_target_side_in_either_pair_order(self, monkeypatch, pair, rows):
+        import io
+        import lzma
+        import urllib.error
+
+        from theseus.config import build, configuration
+        from theseus.data.datasets.ccaligned import CCAligned
+
+        def urlopen(url):
+            if not url.endswith(f"{pair}.tsv.xz"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+            return io.BytesIO(lzma.compress(rows))
+
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        cfg = build(CCAligned.CONFIG)
+        cfg.data.ccaligned.language = "de_DE"
+        with configuration(cfg):
+            assert list(CCAligned()) == ["Hallo", "Welt"]

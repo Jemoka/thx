@@ -1,6 +1,6 @@
 """Append-only object storage for Theseus experiment nodes.
 
-Scalar metadata is written asynchronously into Delta Lake, while blobs are exposed as
+Scalar metadata is written asynchronously into ClickHouse, while blobs are exposed as
 directories whose relative locations are recorded in the same metadata stream.
 ``RecordStore`` adds deliberately simple, process-0-only MessagePack artifacts; it
 is not a checkpointing implementation. Stateful jobs should use
@@ -8,65 +8,73 @@ is not a checkpointing implementation. Stateful jobs should use
 """
 
 import errno
+import fcntl
 import os
 import re
 from base64 import b64encode
 from contextlib import contextmanager
-from numbers import Real
+from numbers import Integral, Real
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Lock, Thread
+from tempfile import NamedTemporaryFile
+from threading import Lock, RLock, Thread
 from time import monotonic, sleep, time_ns
 from typing import (
     Any,
-    Callable,
     Iterator,
+    IO,
     Literal,
     Mapping,
     Self,
     Sequence,
-    TypeVar,
     cast,
     overload,
 )
-from typing_extensions import TypedDict
-from uuid import uuid4
+from typing_extensions import NotRequired, TypedDict
+from uuid import UUID, uuid4
+from urllib.parse import unquote, urlsplit
 
-import chdb
+import clickhouse_connect
+from clickhouse_connect.driver.client import Client
+from clickhouse_connect.driver.exceptions import OperationalError
 import jax
 import pyarrow as pa
-from deltalake import DeltaTable, write_deltalake
-from deltalake.exceptions import CommitFailedError, TableNotFoundError
 from flax import serialization
 from loguru import logger
 
 from theseus.base import JobSpec, Node, PyTree
-from theseus.base.hardware import HardwareResult, local as local_hardware
+from theseus.base.hardware import Cluster, HardwareResult, local as local_hardware
 
 
 _VALUE_BATCH_SIZE = 4096
 _VALUE_FLUSH_SECONDS = 30.0
-_DELTA_IO_ATTEMPTS = 3
-_DELTA_IO_RETRY_SECONDS = 0.25
-_IOResult = TypeVar("_IOResult")
-_chdb_query = cast(Callable[..., pa.Table], chdb.query)
-_METADATA_TYPES: dict[str, pa.DataType] = {
-    "_x_blob": pa.string(),
-    "_x_checkpoint": pa.bool_(),
-    "_x_execution": pa.string(),
-    "_x_event": pa.string(),
-    "_x_finished": pa.bool_(),
-    "_x_job": pa.string(),
-    "_x_name": pa.string(),
-    "_x_nonce": pa.string(),
-    "_x_parent": pa.string(),
-    "_x_prc_idx": pa.int64(),
-    "_x_record": pa.bool_(),
-    "_x_seq": pa.int64(),
-    "_x_tag": pa.string(),
-    "_x_timestamp": pa.int64(),
-    "_x_write": pa.int64(),
+_VALUE_ATTEMPTS = 6
+_VALUE_RETRY_DELAY_SECONDS = 5
+_VALUE_RETRY_MAX_DELAY_SECONDS = 60
+_RECORD_ATTEMPTS = 3
+_RECORD_RETRY_DELAY_SECONDS = 5
+_METADATA_TYPES: dict[str, str] = {
+    "_x_blob": "String",
+    "_x_checkpoint": "Bool",
+    "_x_execution": "String",
+    "_x_event": "String",
+    "_x_finished": "Bool",
+    "_x_identity": "String",
+    "_x_job": "String",
+    "_x_name": "String",
+    "_x_nonce": "String",
+    "_x_parent": "String",
+    "_x_prc_idx": "Int64",
+    "_x_record": "Bool",
+    "_x_seq": "Int64",
+    "_x_tag": "String",
+    "_x_timestamp": "Int64",
+    "_x_write": "Int64",
 }
+
+_METADATA_TABLE = "thx-metadata-v3"
+_IDENTITIES_TABLE = "thx-identities-v0"
+_NODE_KEY = "ifNull(_x_identity, ''), ifNull(_x_name, ''), ifNull(_x_nonce, ''), ifNull(_x_seq, 0)"
 
 ValueRow = dict[str, float | int | str | bool | Path | None]
 
@@ -83,103 +91,129 @@ class SerializedQuery(TypedDict):
     execution: str | None
     finished: bool | None
     latest: bool
+    local: NotRequired[bool]
     sorting: tuple[str, bool] | None
     tag: str | None
 
 
 class ObjectReader:
-    """Read an object store without initializing its write path.
+    """Query ClickHouse metadata and resolve blobs against an object root.
 
-    ``values_dir`` may point at a local mirror of the complete Delta table.
-    Blob paths still resolve against the original object-store root.
+    ``Cluster.metadata`` is a persistent chDB directory/URI or an HTTP(S)
+    ClickHouse DSN. Omission selects ``objects/values/v2`` under the cluster root. ``ROOT/.id`` identifies
+    the backing store and must already exist when opening a reader. Embedded
+    connections hold an exclusive filesystem lock until close; use a server for
+    concurrent processes.
     """
 
-    def __init__(self, object_dir: str | Path, values_dir: str | Path | None = None):
-        self._object_dir = Path(object_dir)
-        self._values_dir = (
-            Path(values_dir) if values_dir is not None else self._object_dir / "values"
-        )
+    def __init__(self, cluster: Cluster):
+        self._identity = UUID((cluster.root_dir / ".id").read_text().strip()).hex
+        self._object_dir = cluster.objects_dir
+        self._metadata = cluster.metadata or str(self._object_dir / "values" / "v2")
+        self._connection_lock = RLock()
+        self._file_lock: IO[bytes] | None = None
+        self._client: Client | None = None
+        ObjectReader.start(self)
 
     @classmethod
-    def local(
-        cls,
-        root_dir: str | Path,
-    ) -> Self:
-        """Open the object data below a local Theseus root for reading."""
-        return cls(Path(root_dir) / "objects")
+    def local(cls, root_dir: str | Path, metadata: str | None = None) -> Self:
+        """Read a local object root using the selected metadata connection."""
+        return cls(
+            Cluster(name="local", root=str(root_dir), work="-", metadata=metadata)
+        )
+
+    def start(self) -> None:
+        """Open a connection, failing immediately if an embedded path is owned."""
+        with self._connection_lock:
+            if self._client is not None:
+                return
+            options: dict[str, Any] = {"dsn": self._metadata}
+            parsed = urlsplit(self._metadata)
+            if parsed.scheme in {"", "chdb"}:
+                if parsed.scheme and (parsed.netloc or parsed.query or parsed.fragment):
+                    raise ValueError(
+                        "embedded metadata must be a persistent chdb:///path"
+                    )
+                path = Path(unquote(parsed.path) if parsed.scheme else self._metadata)
+                path = path.expanduser().resolve()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lock = Path(str(path) + ".lock").open("a+b")
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock.close()
+                    raise RuntimeError(
+                        f"metadata database {path} is already open; "
+                        "configure Cluster.metadata with a ClickHouse server "
+                        "for concurrent processes"
+                    ) from None
+                self._file_lock = lock
+                options = {"interface": "chdb", "path": str(path)}
+            elif parsed.scheme not in {"http", "https"}:
+                raise ValueError(
+                    "metadata must be a chDB path or an HTTP(S) ClickHouse DSN"
+                )
+            else:
+                options["query_retries"] = 2
+            try:
+                if self._file_lock is not None:
+                    path.mkdir(parents=True, exist_ok=True)
+                self._client = clickhouse_connect.get_client(**options)
+            except Exception:
+                if self._file_lock is not None:
+                    self._file_lock.close()
+                    self._file_lock = None
+                raise
+
+    def close(self) -> None:
+        """Close the connection and release embedded database ownership."""
+        with self._connection_lock:
+            try:
+                if self._client is not None:
+                    self._client.close()
+            finally:
+                self._client = None
+                if self._file_lock is not None:
+                    self._file_lock.close()
+                    self._file_lock = None
 
     def query(self, serialized: SerializedQuery | None = None) -> "QueryBuilder":
         """Return a fresh query builder for this reader."""
         return QueryBuilder(self, serialized)
 
     def root(self) -> Path:
-        """Return the original object-store root used to resolve blob paths."""
+        """Return the object-store root used to resolve blob paths."""
         return self._object_dir
 
-    def values(self) -> Path:
-        """Return the directory containing the Delta value table."""
-        return self._values_dir
+    def _schema(self) -> dict[str, str]:
+        with self._connection_lock:
+            if self._client is None:
+                raise RuntimeError("metadata connection is closed; call start() first")
+            return {
+                row["name"]: row["type"].removeprefix("Nullable(").removesuffix(")")
+                for row in self._query_arrow(
+                    "SELECT name, type FROM system.columns "
+                    "WHERE database = currentDatabase() AND table = {table:String}",
+                    params={"table": _METADATA_TABLE},
+                ).to_pylist()
+            }
 
     def _snapshot(self) -> tuple[str, set[str]] | None:
-        """Bind chDB to one committed schema and file set, without inference."""
-        try:
-            table = self._retry_io(lambda: DeltaTable(self.values()))
-        except TableNotFoundError:
-            return None
-        schema = pa.schema(self._retry_io(table.schema).to_arrow())
-        types = {
-            pa.bool_(): "Bool",
-            pa.int64(): "Int64",
-            pa.float64(): "Float64",
-            pa.string(): "String",
-        }
-        structure = ", ".join(
-            f"{QueryBuilder._identifier(field.name)} Nullable({types[field.type]})"
-            for field in schema
-        )
-        paths = ", ".join(
-            f"base64Decode('{b64encode(path.encode()).decode()}')"
-            for path in self._retry_io(table.file_uris)
-        )
-        if not paths:
-            return None
-        encoded = b64encode(structure.encode()).decode()
-        return f"file([{paths}], Parquet, base64Decode('{encoded}'))", set(schema.names)
+        columns = set(self._schema())
+        return (f"`{_METADATA_TABLE}`", columns) if columns else None
 
-    @staticmethod
-    def _query_arrow(sql: str, params: dict[str, Any] | None = None) -> pa.Table:
-        # The parser limit must be set before parsing the SELECT itself.
-        return _chdb_query(
-            f"SET max_query_size = {max(262144, len(sql.encode()) + 1)}; {sql}",
-            "ArrowTable",
-            params=params,
-        )
-
-    @staticmethod
-    def _retry_io(operation: Callable[[], _IOResult]) -> _IOResult:
-        for attempt in range(_DELTA_IO_ATTEMPTS):
-            try:
-                return operation()
-            except OSError as error:
-                message = str(error).lower()
-                transient = error.errno in {
-                    errno.EIO,
-                    errno.ESTALE,
-                    errno.ETIMEDOUT,
-                    errno.ECONNRESET,
-                } or any(
-                    marker in message
-                    for marker in (
-                        "input/output error",
-                        "stale file handle",
-                        "connection timed out",
-                        "connection reset",
-                    )
-                )
-                if not transient or attempt + 1 == _DELTA_IO_ATTEMPTS:
-                    raise
-                sleep(_DELTA_IO_RETRY_SECONDS * 2**attempt)
-        raise AssertionError("unreachable")
+    def _query_arrow(self, sql: str, params: dict[str, Any] | None = None) -> pa.Table:
+        with self._connection_lock:
+            if self._client is None:
+                raise RuntimeError("metadata connection is closed; call start() first")
+            return cast(
+                pa.Table,
+                self._client.query_arrow(
+                    sql,
+                    parameters=params,
+                    settings={"max_query_size": max(262144, len(sql.encode()) + 1024)},
+                ),
+            )
 
     def parents(self, node: Node) -> list[Node]:
         """Return the distinct direct parents recorded for an exact node."""
@@ -194,7 +228,7 @@ class ObjectReader:
             SELECT DISTINCT
                 _x_parent AS parent
             FROM {source}
-            WHERE _x_name = base64Decode('{name}')
+            WHERE _x_identity = '{self._identity}' AND _x_name = base64Decode('{name}')
                 AND _x_nonce = base64Decode('{nonce}')
                 AND _x_seq = {node.seq}
             ORDER BY parent
@@ -210,10 +244,11 @@ class ObjectReader:
 class ObjectStore(ObjectReader):
     """Store blobs and scalar metadata associated with experiment DAG nodes.
 
-    Constructing a store immediately starts its asynchronous Delta writer. Values
+    Constructing a store immediately starts its asynchronous ClickHouse writer. Values
     become queryable after a size- or time-based flush, or after :meth:`close` drains
-    the writer. Each JAX process may write to the shared store; query conflict
-    resolution gives lower process indices precedence.
+    the writer. Concurrent processes require a ClickHouse server; query conflict
+    resolution gives lower process indices precedence. A root's stable ``.id``
+    is created atomically on its first store construction.
 
     Args:
         hardware: Hardware allocation whose current process host determines the
@@ -229,7 +264,40 @@ class ObjectStore(ObjectReader):
         tag: str | None = None,
     ) -> None:
         self.hardware = hardware
-        super().__init__(hardware.hosts[jax.process_index()].cluster.objects_dir)
+        cluster = hardware.hosts[jax.process_index()].cluster
+        identity = cluster.root_dir / ".id"
+        if not identity.exists():
+            # Publish complete contents without replacing a competing creator's ID.
+            with NamedTemporaryFile(dir=identity.parent, prefix=".id.") as pending:
+                pending.write(uuid4().hex.encode())
+                pending.flush()
+                os.fsync(pending.fileno())
+                try:
+                    os.link(pending.name, identity)
+                except FileExistsError:
+                    pass
+                directory = os.open(identity.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        super().__init__(cluster)
+        assert self._client is not None
+        try:
+            self._client.command(
+                f"CREATE TABLE IF NOT EXISTS `{_IDENTITIES_TABLE}` "
+                "(id String, root_dir String) ENGINE = ReplacingMergeTree ORDER BY id"
+            )
+            self._client.insert(
+                _IDENTITIES_TABLE,
+                [[self._identity, str(cluster.root_dir.absolute())]],
+                column_names=["id", "root_dir"],
+                column_type_names=["String", "String"],
+                settings={"async_insert": 0},
+            )
+        except Exception:
+            super().close()
+            raise
         self.execution_id = execution_id
         self.tag = tag
         self.buffer: Queue[ValueRow | None] = Queue()
@@ -240,64 +308,25 @@ class ObjectStore(ObjectReader):
         self.start()
 
     @classmethod
-    def local(cls, root_dir: str | Path) -> Self:
-        """Open an object store rooted on the local machine.
-
-        Args:
-            root_dir: Local Theseus root; object data lives under ``objects``.
-
-        Returns:
-            A started object store using locally detected hardware.
-        """
-        return cls(local_hardware(str(root_dir), "-"))
-
-    @classmethod
-    def compact(cls, root_dir: str | Path) -> dict[str, Any] | None:
-        """Compact ROOT/objects/values without starting a writer or vacuuming.
-
-        Reload the table after concurrent commit conflicts. An absent table
-        is a no-op; obsolete files remain available to existing readers.
-        """
-        values = Path(root_dir) / "objects" / "values"
-        for attempt in range(_DELTA_IO_ATTEMPTS):
-            try:
-                return cast(
-                    dict[str, Any],
-                    cls._retry_io(lambda: DeltaTable(values).optimize.compact()),
-                )
-            except TableNotFoundError:
-                return None
-            except CommitFailedError:
-                if attempt + 1 == _DELTA_IO_ATTEMPTS:
-                    raise
-                sleep(_DELTA_IO_RETRY_SECONDS * 2**attempt)
-        raise AssertionError("unreachable")
+    def local(cls, root_dir: str | Path, metadata: str | None = None) -> Self:
+        """Open a local store using a persistent chDB path or ClickHouse DSN."""
+        hardware = local_hardware(str(root_dir), "-")
+        hardware.hosts[0].cluster.metadata = metadata
+        return cls(hardware)
 
     def close(self) -> None:
-        """Commit queued values, stop the writer, and compact the value table.
-
-        A successfully closed store may be restarted with :meth:`start`.
-        Compaction failures are logged without failing committed writes.
-        Closing never vacuums files needed by existing readers.
-
-        Raises:
-            RuntimeError: If the background writer failed while producing a
-                Delta commit. The original exception is available as the cause.
-        """
-        if self.thread is None:
-            return
-
-        self.buffer.put(None)
-        self.thread.join()
-        self.thread = None
-
-        self._raise_writer_error()
-        try:
-            self.compact(self.root().parent)
-        except Exception as error:
-            logger.warning(
-                "STORE | value compaction failed for {}: {}", self.values(), error
-            )
+        """Drain queued values and release the connection, including on failure."""
+        with self._write_lock:
+            if self.thread is None:
+                super().close()
+                return
+            self.buffer.put(None)
+            try:
+                self.thread.join()
+                self._raise_writer_error()
+            finally:
+                self.thread = None
+                super().close()
 
     #### public writes ####
 
@@ -313,8 +342,8 @@ class ObjectStore(ObjectReader):
     ) -> Iterator[Path]:
         """Open the directory used to write a node's blob.
 
-        On normal context exit, process 0 writes ``nodespec.json`` and every process
-        records the blob's relative path together with the supplied metadata. If the
+        On normal context exit, process 0 creates ``nodespec.json`` if absent and
+        every process records the blob's relative path with the supplied metadata. If the
         context exits with an exception, the partial directory is left in place but
         no metadata row is recorded.
 
@@ -344,8 +373,23 @@ class ObjectStore(ObjectReader):
         # we are not doing here but just fyi.
 
         if jax.process_index() == 0:
-            with open(value / "nodespec.json", "w") as f:
-                f.write(node.model_dump_json())
+            # Publish the identity only after close succeeds. A failed write must
+            # not leave a truncated nodespec that poisons the next retry.
+            specification = value / "nodespec.json"
+            if not specification.exists():
+                pending = value / f".nodespec.{uuid4().hex}.tmp"
+                try:
+                    with pending.open("x") as stream:
+                        stream.write(node.model_dump_json())
+                    try:
+                        os.link(pending, specification)
+                    except FileExistsError:
+                        pass  # A concurrent publisher won; validate its identity below.
+                finally:
+                    pending.unlink(missing_ok=True)
+            existing = Node.model_validate_json(specification.read_text())
+            if existing.serialize() != node.serialize():
+                raise ValueError("Blob node specification has a different identity")
 
         row = dict(metadata) if metadata is not None else {}
         row.update({"_x_blob": os.path.relpath(value, self.root() / "blobs")})
@@ -371,43 +415,51 @@ class ObjectStore(ObjectReader):
         self._raise_writer_error()
         self._validate_values(kv)
         with self._write_lock:
+            if self.thread is None:
+                raise RuntimeError("object store is closed")
             self._write_index = max(self._write_index + 1, time_ns())
             write_index = self._write_index
 
-        row: ValueRow = dict(kv)
-        row.update(
-            {
-                "_x_name": node.name,
-                "_x_nonce": node.nonce,
-                "_x_prc_idx": jax.process_index(),
-                "_x_seq": node.seq,
-                "_x_parent": node.parent,
-                "_x_execution": self.execution_id,
-                "_x_event": uuid4().hex,
-                "_x_tag": self.tag,
-                "_x_timestamp": write_index,
-                "_x_write": write_index,
-            }
-        )
-        self.buffer.put(row)
+            row: ValueRow = dict(kv)
+            row.update(
+                {
+                    "_x_identity": self._identity,
+                    "_x_name": node.name,
+                    "_x_nonce": node.nonce,
+                    "_x_prc_idx": jax.process_index(),
+                    "_x_seq": node.seq,
+                    "_x_parent": node.parent,
+                    "_x_execution": self.execution_id,
+                    "_x_event": uuid4().hex,
+                    "_x_tag": self.tag,
+                    "_x_timestamp": write_index,
+                    "_x_write": write_index,
+                }
+            )
+            self.buffer.put(row)
 
     def start(self) -> None:
-        """Start the asynchronous Delta writer if it is not already running.
-
-        ``ObjectStore`` calls this method during construction. It remains public so
-        a successfully closed store can be reused.
-
-        Raises:
-            RuntimeError: If a writer from an earlier lifecycle failed.
-        """
+        """Open the metadata connection and start the batched writer."""
         self._raise_writer_error()
-        if self.thread is not None:
-            return
-
-        values = self.values()
-        values.mkdir(parents=True, exist_ok=True)
-        self.thread = Thread(target=self._flush_values, args=(values,), daemon=True)
-        self.thread.start()
+        with self._write_lock:
+            if self.thread is not None:
+                return
+            super().start()
+            assert self._client is not None
+            columns = ", ".join(
+                f"{QueryBuilder._identifier(name)} Nullable({kind})"
+                for name, kind in _METADATA_TYPES.items()
+            )
+            try:
+                self._client.command(
+                    f"CREATE TABLE IF NOT EXISTS `{_METADATA_TABLE}` ({columns}) "
+                    f"ENGINE = MergeTree ORDER BY ({_NODE_KEY})"
+                )
+            except Exception:
+                super().close()
+                raise
+            self.thread = Thread(target=self._flush_values, daemon=True)
+            self.thread.start()
 
     #### private methods ####
 
@@ -422,7 +474,7 @@ class ObjectStore(ObjectReader):
                     f"unsupported value type {type(value)!r} for key {key!r}"
                 )
 
-    def _flush_values(self, values: Path) -> None:
+    def _flush_values(self) -> None:
         rows: list[ValueRow] = []
         deadline = monotonic() + _VALUE_FLUSH_SECONDS
 
@@ -431,115 +483,183 @@ class ObjectStore(ObjectReader):
                 try:
                     row = self.buffer.get(timeout=max(0.0, deadline - monotonic()))
                 except Empty:
-                    self._write_values(values, rows)
-                    rows.clear()
-                    deadline = monotonic() + _VALUE_FLUSH_SECONDS
-                    continue
+                    row = None
+                    closing = False
+                else:
+                    closing = row is None
+                    if row is not None:
+                        rows.append(row)
+                        if len(rows) < _VALUE_BATCH_SIZE:
+                            continue
 
-                if row is None:
-                    self._write_values(values, rows)
+                # Keep the same events across retries, including an ambiguous insert.
+                for attempt in range(_VALUE_ATTEMPTS):
+                    try:
+                        self._write_values(rows)
+                        break
+                    except (OSError, OperationalError) as error:
+                        transient = (
+                            isinstance(error, OSError)
+                            and error.errno
+                            in {
+                                errno.EIO,
+                                errno.EINTR,
+                                errno.ESTALE,
+                                errno.ETIMEDOUT,
+                                errno.ECONNRESET,
+                                errno.ECONNREFUSED,
+                                errno.EPIPE,
+                            }
+                        ) or (
+                            isinstance(error, OperationalError)
+                            and any(
+                                marker in str(error).lower()
+                                for marker in (
+                                    "timed out",
+                                    "timeout",
+                                    "connection reset",
+                                    "connection refused",
+                                    "connection aborted",
+                                    "remote end closed",
+                                    "failed to read response data",
+                                )
+                            )
+                        )
+                        if not transient or attempt + 1 == _VALUE_ATTEMPTS:
+                            raise
+                        delay = min(
+                            _VALUE_RETRY_DELAY_SECONDS * 2**attempt,
+                            _VALUE_RETRY_MAX_DELAY_SECONDS,
+                        )
+                        logger.warning(
+                            "STORE | scalar publication failed ({}); retrying in {} seconds ({}/{})",
+                            type(error).__name__,
+                            delay,
+                            attempt + 1,
+                            _VALUE_ATTEMPTS,
+                        )
+                        sleep(delay)
+                rows.clear()
+                deadline = monotonic() + _VALUE_FLUSH_SECONDS
+                if closing:
                     return
-
-                rows.append(row)
-                if len(rows) >= _VALUE_BATCH_SIZE:
-                    self._write_values(values, rows)
-                    rows.clear()
-                    deadline = monotonic() + _VALUE_FLUSH_SECONDS
         except Exception as error:
             self.error = error
 
-    def _write_values(self, values: Path, rows: list[ValueRow]) -> None:
+    def _write_values(self, rows: list[ValueRow]) -> None:
         if not rows:
             return
-        names = sorted({name for row in rows for name in row})
-        try:
-            snapshot = self._retry_io(lambda: DeltaTable(values))
-        except TableNotFoundError:
-            snapshot = None
-        types = dict(_METADATA_TYPES)
-        if snapshot is not None:
-            types.update(
-                {
-                    f.name: f.type
-                    for f in pa.schema(self._retry_io(snapshot.schema).to_arrow())
+        with self._connection_lock:
+            schema = self._schema()
+            columns: dict[str, str] = {}
+            data = []
+            for name in sorted({name for row in rows for name in row}):
+                values = [row.get(name) for row in rows]
+                kinds = {
+                    "String"
+                    if isinstance(value, str)
+                    else "Bool"
+                    if isinstance(value, bool)
+                    else "Int64"
+                    if isinstance(value, Integral)
+                    else "Float64"
+                    for value in values
+                    if value is not None
                 }
-            )
-        columns = {}
-        for name in names:
-            scalars = [pa.scalar(row.get(name)) for row in rows]
-            inferred = pa.null()
-            for scalar in scalars:
-                inferred = self._lub(inferred, scalar.type)
-            target = types.get(name, inferred)
-            if pa.types.is_null(target):
-                raise TypeError(f"cannot infer type of all-null column {name!r}")
-            if self._lub(target, inferred) != target and not (
-                pa.types.is_integer(target) and pa.types.is_floating(inferred)
-            ):
-                raise TypeError(
-                    f"column {name!r} has fixed type {target}, got {inferred}"
-                )
-            # Safe casts reject truncation, overflow, and inexact int -> float.
-            columns[name] = pa.array(
-                [s.cast(target, safe=True) for s in scalars], type=target
-            )
-        creation = values / ".creating"
-        if snapshot is None:
-            self._retry_io(lambda: creation.touch(exist_ok=False))
-        try:
-            # A creator may have finished since our initial lookup. Do not let
-            # delta-rs retry creation over its schema; only appends may retry.
-            if snapshot is None and self._retry_io(
-                lambda: DeltaTable.is_deltatable(str(values))
-            ):
-                raise FileExistsError(f"Delta table was concurrently created: {values}")
-            for attempt in range(_DELTA_IO_ATTEMPTS):
-                try:
-                    self._retry_io(
-                        lambda: write_deltalake(
-                            snapshot if snapshot is not None else values,
-                            pa.table(columns),
-                            mode="append" if snapshot is not None else "error",
-                            schema_mode="merge",
+                if "String" in kinds:
+                    inferred = "String"
+                elif kinds <= {"Int64", "Float64"}:
+                    inferred = "Float64" if "Float64" in kinds else "Int64"
+                elif kinds == {"Bool"}:
+                    inferred = "Bool"
+                else:
+                    raise TypeError(f"incompatible scalar types for column {name!r}")
+                target = schema.get(name, _METADATA_TYPES.get(name))
+                if target is None:
+                    if not kinds:
+                        raise TypeError(
+                            f"cannot infer type of all-null column {name!r}"
                         )
-                    )
-                    break
-                except CommitFailedError:
-                    if snapshot is None or attempt + 1 == _DELTA_IO_ATTEMPTS:
-                        raise
-                    snapshot = self._retry_io(lambda: DeltaTable(values))
-                    schema = pa.schema(self._retry_io(snapshot.schema).to_arrow())
-                    if any(
-                        name not in schema.names
-                        or schema.field(name).type != column.type
-                        for name, column in columns.items()
+                    target = inferred
+                converted: list[float | int | str | bool | None] = []
+                for value in values:
+                    if value is None:
+                        converted.append(None)
+                        continue
+                    if target == "String":
+                        converted.append(
+                            str(value).lower()
+                            if isinstance(value, bool)
+                            else str(value)
+                        )
+                        continue
+                    if isinstance(value, (str, Path)) or isinstance(value, bool) != (
+                        target == "Bool"
                     ):
-                        raise
-                    sleep(_DELTA_IO_RETRY_SECONDS * 2**attempt)
-        finally:
-            if snapshot is None:
-                self._retry_io(lambda: creation.unlink(missing_ok=True))
-
-    @staticmethod
-    def _lub(left: pa.DataType, right: pa.DataType) -> pa.DataType:
-        """Find a scalar common type; this never changes a stored column type."""
-        if pa.types.is_null(left):
-            left = right
-        if pa.types.is_null(right):
-            right = left
-        if pa.types.is_string(left) or pa.types.is_string(right):
-            return pa.string()
-        if all(
-            pa.types.is_integer(t) or pa.types.is_floating(t) for t in (left, right)
-        ):
-            return (
-                pa.float64()
-                if any(pa.types.is_floating(t) for t in (left, right))
-                else pa.int64()
+                        raise TypeError(
+                            f"column {name!r} has fixed type {target}, got {type(value).__name__}"
+                        )
+                    if target == "Bool":
+                        converted.append(value)
+                    elif target == "Int64":
+                        number = int(value)
+                        if number != value or not -(2**63) <= number < 2**63:
+                            raise TypeError(
+                                f"unsafe Int64 conversion for column {name!r}: {value}"
+                            )
+                        converted.append(number)
+                    elif target == "Float64":
+                        if isinstance(value, Integral) and abs(value) > 2**53:
+                            raise TypeError(
+                                f"unsafe Float64 conversion for column {name!r}: {value}"
+                            )
+                        converted.append(float(value))
+                    else:
+                        raise TypeError(f"unsupported column type {target!r}")
+                columns[name] = target
+                data.append(converted)
+            assert self._client is not None
+            additions = [
+                f"ADD COLUMN IF NOT EXISTS {QueryBuilder._identifier(name)} "
+                f"Nullable({kind})"
+                for name, kind in columns.items()
+                if name not in schema
+            ]
+            if additions:
+                self._client.command(
+                    f"ALTER TABLE `{_METADATA_TABLE}` {', '.join(additions)}",
+                    settings={
+                        "max_query_size": max(
+                            262144,
+                            sum(
+                                len(name.encode()) * 2 + 128
+                                for name in schema.keys() | columns.keys()
+                            )
+                            + 4096,
+                        )
+                    },
+                )
+                # IF NOT EXISTS does not validate a concurrent creator's type.
+                schema = self._schema()
+                for name, kind in columns.items():
+                    if schema[name] != kind:
+                        raise TypeError(
+                            f"column {name!r} has fixed type {schema[name]}, got {kind}"
+                        )
+            self._client.insert(
+                _METADATA_TABLE,
+                data,
+                column_names=list(columns),
+                column_type_names=[f"Nullable({kind})" for kind in columns.values()],
+                column_oriented=True,
+                settings={
+                    "max_query_size": max(
+                        262144,
+                        sum(len(name.encode()) * 2 + 4 for name in columns) + 4096,
+                    ),
+                    "async_insert": 0,
+                },
             )
-        if left == right:
-            return left
-        raise TypeError(f"no common scalar type for {left} and {right}")
 
 
 class RecordStore(ObjectStore):
@@ -610,8 +730,7 @@ class RecordStore(ObjectStore):
             Folded metadata with decoded MessagePack records added as ``payload``.
             The original blob path remains available as ``blob``.
         """
-        values = self.query().node(node).select()
-        return values[0] if values else {}
+        return self.query().get(node)
 
     def artifact(
         self,
@@ -670,11 +789,35 @@ class RecordStore(ObjectStore):
             node, suffix, description, payload = record
             try:
                 encoded = serialization.to_bytes(jax.device_get(payload))
-                with self.blob(node, description) as directory:
-                    target = directory / f"{suffix}.msgpack"
-                    pending = directory / f".{target.name}.tmp"
-                    pending.write_bytes(encoded)
-                    pending.replace(target)
+                for attempt in range(_RECORD_ATTEMPTS):
+                    try:
+                        with self.blob(node, description) as directory:
+                            target = directory / f"{suffix}.msgpack"
+                            pending = directory / f".{target.name}.tmp"
+                            pending.write_bytes(encoded)
+                            pending.replace(target)
+                        break
+                    except OSError as error:
+                        if (
+                            error.errno
+                            not in {
+                                errno.EIO,
+                                errno.EINTR,
+                                errno.ESTALE,
+                                errno.ETIMEDOUT,
+                            }
+                            or attempt + 1 == _RECORD_ATTEMPTS
+                        ):
+                            raise
+                        delay = _RECORD_RETRY_DELAY_SECONDS * 2**attempt
+                        logger.warning(
+                            "STORE | record {} write failed; retrying in {} seconds ({}/{})",
+                            suffix,
+                            delay,
+                            attempt + 1,
+                            _RECORD_ATTEMPTS,
+                        )
+                        sleep(delay)
             except Exception as error:
                 if self._record_error is None:
                     self._record_error = error
@@ -715,7 +858,7 @@ class QueryBuilder:
         ``.where("eval/score", ">", 0.8).all()`` to return matching nodes.
 
     Args:
-        store: Object store or reader containing the Parquet value parts to query.
+        store: Object store or reader containing the metadata table to query.
         serialized: Optional previously serialized query state.
     """
 
@@ -749,8 +892,14 @@ class QueryBuilder:
             self._execution = serialized["execution"]
             self._finished = serialized["finished"]
             self._latest = serialized["latest"]
+            self._local = serialized.get("local", False)
             self._sorting = serialized["sorting"]
             self._tag = serialized["tag"]
+
+    def local(self) -> Self:
+        """Restrict results to the backing store of the executing reader."""
+        self._local = True
+        return self
 
     def node(self, node: Node | str) -> Self:
         """Restrict the query to a serialized node identity.
@@ -775,7 +924,7 @@ class QueryBuilder:
         Returns:
             This builder, for continued chaining.
         """
-        self._filters.append(f"_x_name = {self._parameter(name)}")
+        self._filters.append(f"ifNull(_x_name, '') = {self._parameter(name)}")
         return self
 
     def nonce(self, nonce: str) -> Self:
@@ -885,6 +1034,14 @@ class QueryBuilder:
                 name=run if run is not None else wildcard,
             )
         )
+        if wildcard not in name:
+            return self.name(name)
+        prefix = name.split(wildcard, 1)[0]
+        if prefix:
+            self._filters.append(
+                f"startsWith(ifNull(_x_name, ''), {self._parameter(prefix)})"
+            )
+        # Keep the regex for component boundaries and non-leading wildcards.
         pattern = re.escape(name).replace(re.escape(wildcard), ".*")
         self._filters.append(f"match(_x_name, {self._parameter(f'^{pattern}$')})")
         return self
@@ -944,6 +1101,18 @@ class QueryBuilder:
         """
         self._sorting = (key, ascending)
         return self
+
+    def get(self, node: Node | str, *, raw: bool = False) -> ValueRow:
+        """Return one matching node, preferring this backing store, or {}.
+
+        Foreign scalar values are readable. Selecting a foreign blob raises
+        the same ownership error as select(). Use local().get(node) to
+        exclude foreign rows entirely.
+        """
+        self.node(node)
+        self._prefer_local = True
+        rows = self.select(raw=raw)
+        return rows[0] if rows else {}
 
     def all(self) -> list[Node]:
         """Return all matching node identities and clear the query.
@@ -1023,7 +1192,28 @@ class QueryBuilder:
                 for key, value in row.items()
                 if value is not None and (raw or not key.startswith("_x_"))
             }
+            if raw and keys is not None and "_x_identity" not in keys:
+                values.pop("_x_identity", None)
             if blob is not None:
+                if row["_x_identity"] != self.store._identity:
+                    # Migrated roots have no registered path until a writer opens them.
+                    try:
+                        paths = self.store._query_arrow(
+                            f"SELECT root_dir FROM `{_IDENTITIES_TABLE}` FINAL "
+                            "WHERE id = {id:String}",
+                            params={"id": row["_x_identity"]},
+                        )
+                        path = paths["root_dir"][0].as_py() if paths.num_rows else None
+                    except Exception:
+                        # An unavailable registry must never mask the ownership error.
+                        path = None
+                    hint = f" Last known root: {path}" if path else ""
+                    raise ValueError(
+                        f"Cannot resolve blob for node={node.serialize()}. "
+                        f"Expected backing store {row['_x_identity']}, "
+                        f"but the current store is {self.store._identity}. "
+                        f"Open the matching store or restrict the query with .local().{hint}"
+                    )
                 values["blob"] = self.store.root() / "blobs" / blob
             result.append((node, values))
         if return_nodes:
@@ -1042,6 +1232,8 @@ class QueryBuilder:
         self._execution = None
         self._finished = None
         self._latest = False
+        self._local = False
+        self._prefer_local = False
         self._sorting = None
         self._tag = None
 
@@ -1059,43 +1251,65 @@ class QueryBuilder:
         physical = {"_x_blob" if key == "blob" else key for key in requested or ()}
         if physical - columns:
             return None
-        if any(key not in columns for key, _, _ in self._predicates):
-            return None
-        if self._jobs and "_x_job" not in columns:
-            return None
-        if self._artifact and "_x_record" not in columns:
-            return None
-        if self._checkpoint and "_x_checkpoint" not in columns:
-            return None
-        if self._execution is not None and "_x_execution" not in columns:
-            return None
-        if self._tag is not None and "_x_tag" not in columns:
+        required = {key for key, _, _ in self._predicates}
+        required.update(
+            key
+            for key, enabled in (
+                ("_x_job", bool(self._jobs)),
+                ("_x_record", self._artifact),
+                ("_x_checkpoint", self._checkpoint),
+                ("_x_execution", self._execution is not None),
+                ("_x_tag", self._tag is not None),
+            )
+            if enabled
+        )
+        if required - columns:
             return None
 
         filters = list(self._filters)
+        if self._local:
+            filters.append(f"_x_identity = {self._parameter(self.store._identity)}")
         if self._execution is not None:
             filters.append(f"_x_execution = {self._parameter(self._execution)}")
         if self._tag is not None:
             filters.append(f"_x_tag = {self._parameter(self._tag)}")
-        where_sql = f"WHERE {' AND '.join(filters)}" if filters else ""
-
         if self._finished is not None:
-            scope_finished = False
-            if "_x_finished" in columns:
-                scope_finished = bool(
-                    self.store._query_arrow(
-                        f"""
-                        SELECT countIf(_x_finished = true) > 0 AS finished
-                        FROM {source}
-                        {where_sql}
-                        """,
-                        params=self._params,
-                    )
-                    .column("finished")[0]
-                    .as_py()
+            if "_x_finished" not in columns:
+                if self._finished:
+                    return None
+            else:
+                finished = self._select_sql(
+                    source,
+                    ["_x_identity"],
+                    [*filters, "_x_finished = true"],
+                    grouped=False,
                 )
-            if scope_finished != self._finished:
-                return None
+                membership = "IN" if self._finished else "NOT IN"
+                filters.append(f"_x_identity {membership} ({finished})")
+
+        scope = list(filters)
+        # Find candidate identities from sparse events, then retain every scoped
+        # event for those identities. HAVING still decides the resolved result.
+        candidate = None
+        if self._checkpoint:
+            candidate = "_x_checkpoint = true"
+        elif self._artifact:
+            candidate = "_x_record = true"
+        elif self._jobs:
+            candidate = f"_x_job = {self._jobs[0]}"
+        elif self._predicates:
+            key, operator, parameter = self._predicates[0]
+            identifier = self._identifier(key)
+            candidate = (
+                f"{identifier} {operator} {parameter}"
+                if operator is not None
+                else f"{identifier} IS NOT NULL"
+            )
+        if candidate:
+            candidates = self._select_sql(
+                source, [_NODE_KEY], [*filters, candidate], grouped=False
+            )
+            filters.append(f"({_NODE_KEY}) IN ({candidates})")
 
         priority = "tuple(-__x_prc_idx, __x_write, __x_event)"
         having: list[str] = []
@@ -1116,7 +1330,6 @@ class QueryBuilder:
         for job in self._jobs:
             having.append(f"countIf(_x_job = {job}) > 0")
 
-        having_sql = f"HAVING {' AND '.join(having)}" if having else ""
         order_sql = "_x_name, _x_nonce, _x_seq"
         limit_sql = ""
         if self._latest:
@@ -1126,8 +1339,18 @@ class QueryBuilder:
         elif self._sorting is not None and self._sorting[0] == "_x_lineage_write":
             lineage_write = "max(max(__x_write))"
             order_sql = (
-                f"{lineage_write} OVER (PARTITION BY _x_name, _x_nonce), "
+                f"{lineage_write} OVER (PARTITION BY _x_identity, _x_name, _x_nonce), "
                 "_x_seq, _x_name, _x_nonce"
+            )
+        elif self._sorting is not None and self._sorting[0] in {
+            "_x_name",
+            "_x_nonce",
+            "_x_seq",
+        }:
+            identifier = self._identifier(self._sorting[0])
+            direction = "ASC" if self._sorting[1] else "DESC"
+            order_sql = (
+                f"{identifier} {direction} NULLS LAST, _x_name, _x_nonce, _x_seq"
             )
         elif self._sorting is not None and self._sorting[0] in columns:
             identifier = self._identifier(self._sorting[0])
@@ -1137,23 +1360,20 @@ class QueryBuilder:
                 f"argMaxIf({identifier}, {priority}, {identifier} IS NOT NULL) "
                 f"{direction}, _x_name, _x_nonce, _x_seq"
             )
-        selected = ["_x_name", "_x_nonce", "_x_seq"]
+        if self._prefer_local:
+            local = self._parameter(self.store._identity)
+            order_sql = f"(_x_identity = {local}) DESC, {order_sql}"
+            limit_sql = "LIMIT 1"
+        order_sql += ", _x_identity"
+        selected = ["_x_name", "_x_nonce", "_x_seq", "_x_identity"]
         result_columns = list(selected)
         if read:
-            user_columns = {
+            folded_columns = sorted(
                 key
-                for key in columns
-                if not key.startswith("_x_") and (requested is None or key in requested)
-            }
-            raw_columns = {
-                key
-                for key in columns
-                if key.startswith("_x_")
-                and key not in {"_x_name", "_x_nonce", "_x_seq", "_x_blob"}
-                and raw
+                for key in columns - set(selected) - {"_x_blob"}
+                if (raw or not key.startswith("_x_"))
                 and (requested is None or key in requested)
-            }
-            folded_columns = sorted(user_columns | raw_columns)
+            )
             if "_x_blob" in columns and (
                 requested is None or {"blob", "_x_blob"} & requested
             ):
@@ -1164,7 +1384,58 @@ class QueryBuilder:
                     f"APPLY(value -> argMaxIf(value, {priority}, value IS NOT NULL))"
                 )
                 result_columns.extend(folded_columns)
-        sql = f"""
+        grouped = True
+        if self._latest and not self._prefer_local:
+            # Without node-level predicates, the newest event identifies the newest
+            # node directly. Otherwise resolve candidates before reading wide values.
+            winner_order = (
+                order_sql
+                if having
+                else "__x_write DESC, _x_seq DESC, _x_name, _x_nonce, _x_identity"
+            )
+            if len(result_columns) > 4:
+                winner = self._select_sql(
+                    source,
+                    [_NODE_KEY],
+                    filters,
+                    having,
+                    winner_order,
+                    "LIMIT 1",
+                    grouped=bool(having),
+                )
+                filters = [*scope, f"({_NODE_KEY}) IN ({winner})"]
+                having = []
+            elif not having:
+                grouped = False
+                order_sql = winner_order
+
+        sql = self._select_sql(
+            source, selected, filters, having, order_sql, limit_sql, grouped=grouped
+        )
+        sql += " SETTINGS prefer_column_name_to_alias = 1"
+        table = self.store._query_arrow(sql, params=self._params)
+        # APPLY names outputs after their expressions; restore the public keys.
+        return table.rename_columns(result_columns)
+
+    #### helper methods ####
+
+    @staticmethod
+    def _select_sql(
+        source: str,
+        selected: Sequence[str],
+        filters: Sequence[str],
+        having: Sequence[str] = (),
+        order_sql: str = "",
+        limit_sql: str = "",
+        *,
+        grouped: bool = True,
+    ) -> str:
+        """Compile candidate, winner, and value reads with the same scope rules."""
+        where_sql = f"WHERE {' AND '.join(filters)}" if filters else ""
+        having_sql = f"HAVING {' AND '.join(having)}" if having else ""
+        group_sql = "GROUP BY _x_identity, _x_name, _x_nonce, _x_seq" if grouped else ""
+        order_sql = f"ORDER BY {order_sql}" if order_sql else ""
+        return f"""
             SELECT {", ".join(selected)}
             FROM (
                 SELECT *, _x_prc_idx AS __x_prc_idx,
@@ -1172,17 +1443,11 @@ class QueryBuilder:
                 FROM {source}
             )
             {where_sql}
-            GROUP BY _x_name, _x_nonce, _x_seq
+            {group_sql}
             {having_sql}
-            ORDER BY {order_sql}
+            {order_sql}
             {limit_sql}
-            SETTINGS prefer_column_name_to_alias = 1
-            """
-        table = self.store._query_arrow(sql, params=self._params)
-        # APPLY names outputs after their expressions; restore the public keys.
-        return table.rename_columns(result_columns)
-
-    #### helper methods ####
+        """
 
     @staticmethod
     def _identifier(key: str) -> str:
@@ -1224,6 +1489,7 @@ class _SerializedQueryBuilder(QueryBuilder):
             "execution": self._execution,
             "finished": self._finished,
             "latest": self._latest,
+            "local": self._local,
             "sorting": self._sorting,
             "tag": self._tag,
         }

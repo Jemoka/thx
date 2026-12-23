@@ -38,9 +38,11 @@ class Block(Module):
         self.ln_2 = configure(LayerNorm)
         self.mlp = configure(MLP)
 
-    def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
-        x_attn = x + self.attn(self.ln_1(x), **kwargs)
-        x_out = x_attn + self.mlp(self.ln_2(x_attn))
+    def __call__(
+        self, x: jax.Array, *, deterministic: bool = False, **kwargs: Any
+    ) -> jax.Array:
+        x_attn = x + self.attn(self.ln_1(x), deterministic=deterministic, **kwargs)
+        x_out = x_attn + self.mlp(self.ln_2(x_attn), deterministic=deterministic)
         if self.instrument_components:
             self.measure(x, x_attn, x_out, kwargs)
         return cast(jax.Array, x_out)

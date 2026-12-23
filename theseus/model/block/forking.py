@@ -42,6 +42,8 @@ class ThoughtBlock(Block):
     def __call__(  # type: ignore[override]
         self,
         x: jax.Array,
+        *,
+        deterministic: bool = False,
         **kwargs: Any,
     ) -> Union[jax.Array, ForkingOutput]:
         """
@@ -49,6 +51,7 @@ class ThoughtBlock(Block):
 
         Args:
             x: Input tensor of shape (B, T, C).
+            deterministic: Disable dropout in attention and the MLP.
             **kwargs: Must include cumulative_scores, token_index for forking mode.
 
         Returns:
@@ -58,11 +61,10 @@ class ThoughtBlock(Block):
         cumulative_scores: Optional[jax.Array] = kwargs.get("cumulative_scores")
         token_index: Optional[jax.Array] = kwargs.get("token_index")
         padding_mask: Optional[jax.Array] = kwargs.get("padding_mask")
-        deterministic: bool = kwargs.get("deterministic", False)
 
         if cumulative_scores is None or token_index is None:
             # Fall back to standard Block behavior
-            return super().__call__(x, **kwargs)
+            return super().__call__(x, deterministic=deterministic, **kwargs)
 
         exponentiated_scores = jnp.exp(cumulative_scores)
 

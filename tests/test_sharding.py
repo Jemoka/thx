@@ -259,7 +259,7 @@ def test_fsdp_gathers_weights_for_inference(trainer_factory, tp):
     )
     masks = jax.device_put(np.ones((4, 2), bool), x.sharding)
     generate = jax.jit(
-        lambda state, x, mask: inference._autoregress(
+        lambda state, x, mask: inference._generate(
             state, jax.random.PRNGKey(0), x, mask, 4, 0.0, 1.0
         ),
         in_shardings=(inference.state_sharding, x.sharding, x.sharding),

@@ -3,6 +3,7 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import jax
+import jax.numpy as jnp
 import pytest
 
 from theseus.base import Node
@@ -10,7 +11,17 @@ from theseus.config import build, configuration
 from theseus.evaluation.base import Evaluator
 from theseus.evaluation.base import EvaluatorConfig
 from theseus.data.tokenizer import TokenizerConfig
-from theseus.inference.base import InferenceJob
+from theseus.inference.base import InferenceJob, _top_p_filter_logits
+
+
+def test_top_p_keeps_the_threshold_token_and_stops_at_exact_mass():
+    logits = jnp.array([[0.0, 2.0, 1.0]])
+    filtered = _top_p_filter_logits(logits, 0.8)
+    assert filtered.tolist() == [[-jnp.inf, 2.0, 1.0]]
+
+    uniform = jnp.zeros((1, 4), dtype=jnp.bfloat16)
+    assert jnp.isfinite(_top_p_filter_logits(uniform, 0.5)).sum() == 2
+    assert jnp.isfinite(_top_p_filter_logits(uniform, 0.5001)).sum() == 3
 
 
 def _trainer() -> Any:

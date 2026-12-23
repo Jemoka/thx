@@ -37,3 +37,10 @@ def test_character_codepoints_and_roundtrip():
 def test_invalid_character_configuration(charset, eot):
     with pytest.raises(ValueError):
         TrivialCharacterTokenizer(charset, eot)
+
+
+def test_vocab_size_counts_encodable_ids():
+    assert get_tokenizer(TokenizerConfig(backend='trivial_numeric')).vocab_size is None
+    character = get_tokenizer(TokenizerConfig(backend='trivial_character', charset='IVX+|é'))
+    assert character.vocab_size == ord('é') + 1
+    assert get_tokenizer(TokenizerConfig()).vocab_size == 100277  # cl100k_base, ChatML included

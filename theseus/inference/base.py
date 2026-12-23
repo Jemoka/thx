@@ -60,6 +60,22 @@ class InferenceConfig:
     per_device_batch_size: int = field("training/per_device_batch_size", default=1)
 
 
+def _top_p_filter_logits(logits: jnp.ndarray, top_p: float) -> jnp.ndarray:
+    """Keep the shortest descending prefix whose mass reaches top_p."""
+    if top_p >= 1.0:
+        return logits
+    sort_idx = jnp.argsort(logits, axis=-1)[:, ::-1]
+    sorted_logits = jnp.take_along_axis(logits, sort_idx, axis=-1)
+    sorted_probs = jax.nn.softmax(sorted_logits.astype(jnp.float32), axis=-1)
+    cumprobs = jnp.cumsum(sorted_probs, axis=-1)
+    keep_sorted = jnp.pad(
+        cumprobs[:, :-1] < top_p, ((0, 0), (1, 0)), constant_values=True
+    )
+    keep = jnp.zeros_like(logits, dtype=jnp.bool_)
+    keep = keep.at[jnp.arange(logits.shape[0])[:, None], sort_idx].set(keep_sorted)
+    return jnp.where(keep, logits, jnp.array(-jnp.inf, dtype=logits.dtype))
+
+
 class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
     """Run inference with owned state or with state borrowed from a trainer.
 
@@ -366,7 +382,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         masks = np.asarray(padded_masks, dtype=np.bool_)
         return padded, masks
 
-    def _autoregress(
+    def _generate(
         self,
         state: train_state.TrainState,
         key: jax.Array,
@@ -397,21 +413,6 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         """
         del eos_token
 
-        def top_p_filter_logits(logits: jnp.ndarray, top_p: float) -> jnp.ndarray:
-            if top_p >= 1.0:
-                return logits
-            sort_idx = jnp.argsort(logits, axis=-1)[:, ::-1]
-            sorted_logits = jnp.take_along_axis(logits, sort_idx, axis=-1)
-            sorted_probs = jax.nn.softmax(sorted_logits, axis=-1)
-            cumprobs = jnp.cumsum(sorted_probs, axis=-1)
-            keep_sorted = cumprobs <= top_p
-            keep_sorted = keep_sorted.at[:, 0].set(True)
-            keep = jnp.zeros_like(logits, dtype=jnp.bool_)
-            keep = keep.at[jnp.arange(logits.shape[0])[:, None], sort_idx].set(
-                keep_sorted
-            )
-            return jnp.where(keep, logits, jnp.array(-jnp.inf, dtype=logits.dtype))
-
         def sample_token(
             logits: jnp.ndarray, key: jax.Array
         ) -> tuple[jnp.ndarray, jax.Array]:
@@ -420,7 +421,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
             key, subkey = jax_random.split(key)
             scaled = logits / temperature
             if top_p is not None:
-                scaled = top_p_filter_logits(scaled, float(top_p))
+                scaled = _top_p_filter_logits(scaled, float(top_p))
             tok = jax.random.categorical(subkey, scaled, axis=-1).astype(jnp.int32)
             return tok, key
 
@@ -601,7 +602,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
                     )
                 x_batch, mask_batch = batch
                 carry, batch_key = jax.random.split(carry)
-                results = self._autoregress(
+                results = self._generate(
                     state.replace(params=params),
                     batch_key,
                     x_batch,
@@ -612,8 +613,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
                 )
                 return carry, results
 
-            _, rollouts = jax.lax.scan(generate_one, key, (xs_chunk, masks_chunk))
-            return rollouts
+            return jax.lax.scan(generate_one, key, (xs_chunk, masks_chunk))
 
         logger.debug(
             "INFERENCE | rollout creating chunk jit total_tokens={} temperature={} top_p={} chunk_sharding={}",
@@ -625,7 +625,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         jitted_chunk = jax.jit(
             evaluate_chunk,
             in_shardings=(self.state_sharding, chunk_sharding, chunk_sharding, None),
-            out_shardings=chunk_sharding,
+            out_shardings=(None, chunk_sharding),
         )
         self._rollout_chunk_jit = jitted_chunk
         self._rollout_chunk_jit_key = cache_key
@@ -832,6 +832,12 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         )
 
         self.key, key = jax.random.split(self.key)
+        # Match the replicated scan carry so the second chunk reuses the first JIT.
+        key = multihost_utils.host_local_array_to_global_array(
+            key,
+            self.mesh,
+            P(),  # type: ignore[no-untyped-call]
+        )
         total_tokens = max_prompt_length + max_new_tokens
         logger.debug(
             "INFERENCE | rollout prepared N={} padded_N={} longest={} input={} global={} total_tokens={} sharding={}",
@@ -865,7 +871,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
                 xs[chunk_start:chunk_end].shape,
             )
             chunk_t0 = time.perf_counter()
-            chunk_results = jitted_chunk(
+            key, chunk_results = jitted_chunk(
                 self.state,
                 xs[chunk_start:chunk_end],
                 masks[chunk_start:chunk_end],

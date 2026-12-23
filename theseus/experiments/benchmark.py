@@ -8,7 +8,8 @@ from flax.core import unfreeze
 
 from theseus.evaluation.base import Evaluator, Evaluation
 from theseus.inference.base import InferenceConfig
-from theseus.model.models import GPT
+from theseus.inference.diffusion import MaskedDiffusionEvaluator
+from theseus.model.models import GPT, Bert
 from theseus.model.module import Module
 from theseus.registry import job
 from theseus.training.backbone import BackboneConfig, ModelDtypeConfig, load_backbone
@@ -19,6 +20,11 @@ class Evaluate(Evaluator[GPT]):
     """Evaluate initialized or restored GPT weights with a declared EVALUATION."""
 
     MODEL = GPT
+
+
+@job("gpt/evaluate/masked_diffusion")
+class EvaluateMaskedDiffusion(MaskedDiffusionEvaluator[Bert]):
+    MODEL = Bert
 
 
 @job("backbone/evaluate")

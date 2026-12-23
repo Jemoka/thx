@@ -268,11 +268,12 @@ def _label_params(params: Any) -> Any:
     custom ``param_labels`` callable to :func:`muon` for non-standard layouts.
     """
 
-    def _classify(path: Any, leaf: jax.Array) -> str:
+    def _classify(path: Any, leaf: jax.Array | meta.Partitioned[jax.Array]) -> str:
         path_str = ".".join(
             k.key if hasattr(k, "key") else str(k) for k in path
         ).lower()
-        if leaf.ndim <= 1:
+        value = leaf.value if isinstance(leaf, meta.Partitioned) else leaf
+        if value.ndim <= 1:
             return "scalar"
         if any(kw in path_str for kw in _UNEMBED_KWS):
             return "unembedding"
@@ -280,7 +281,9 @@ def _label_params(params: Any) -> Any:
             return "embedding"
         return "matrix"
 
-    return jax.tree_util.tree_map_with_path(_classify, params)
+    return jax.tree_util.tree_map_with_path(
+        _classify, params, is_leaf=meta.is_axis_metadata
+    )
 
 
 # ---------------------------------------------------------------------------

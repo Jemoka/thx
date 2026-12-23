@@ -149,7 +149,7 @@ def main(suffix, root, name, project, group, num_tokens, temperature, top_p):
 
         key, subkey = jax.random.split(key)
         with configuration(cfg):
-            result = inference._autoregress(
+            result = inference._generate(
                 inference.state,
                 subkey,
                 xs,

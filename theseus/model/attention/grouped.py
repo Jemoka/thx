@@ -265,28 +265,26 @@ class GroupedSelfAttention(SelfAttention):
         **kwargs: Any,
     ) -> Optional[jax.Array]:
         # When cache is active, _cache_index is passed from __call__
+        sliding = kwargs.get("sliding", False) and self.sliding_window > 0
         ci = kwargs.get("_cache_index")
         if ci is not None:
             mask = cache_mask(t, ci)
-            if self.has_variable("cache", "cached_padding_mask"):
-                pad: jax.Array = self.get_variable("cache", "cached_padding_mask")
-                mask = mask & pad[:, None, None, :]
-            return mask
+            if sliding:
+                mask &= jnp.arange(t) >= ci - self.sliding_window
+            pad: jax.Array | None = self.get_variable("cache", "cached_padding_mask")
+            return combine_padding(mask, pad)
         # Accept an already-prepared 4D mask (True=keep) for parity/debug
         if padding_mask is not None and padding_mask.ndim == 4:
             return padding_mask
-        sliding = kwargs.get("sliding", False)
         if self.bidirectional:
-            if sliding and self.sliding_window > 0:
+            if sliding:
                 raise ValueError(
                     "bidirectional sliding-window attention is not supported yet; "
                     "set architecture.use_sliding_window=False"
                 )
             return None if padding_mask is None else padding_mask[:, None, None, :]
         base = (
-            sliding_window_mask(t, self.sliding_window)
-            if sliding and self.sliding_window > 0
-            else causal_mask(t)
+            sliding_window_mask(t, self.sliding_window) if sliding else causal_mask(t)
         )
         return combine_padding(base, padding_mask)
 

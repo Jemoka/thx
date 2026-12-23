@@ -62,6 +62,23 @@ def test_declared_optimizer_matches_legacy_updates(name, optimizer):
         params = optax.apply_updates(params, updates)
 
 
+def test_muon_logical_axes_preserve_mixed_optimizer_updates():
+    import flax.linen as nn
+
+    params = {"wte": jnp.ones((3, 2)), "kernel": jnp.eye(2), "bias": jnp.ones(2)}
+    annotated = {
+        "wte": nn.LogicallyPartitioned(params["wte"], ("vocab", "embed")),
+        "kernel": nn.LogicallyPartitioned(params["kernel"], ("in", "out")),
+        "bias": params["bias"],
+    }
+    tx = Muon.optimizer(0.01, Muon.config())
+    expected, _ = tx.update(params, tx.init(params), params)
+    actual, _ = tx.update(annotated, tx.init(annotated), annotated)
+    assert jax.tree.structure(actual) == jax.tree.structure(annotated)
+    for update, reference in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(update, reference)
+
+
 def test_default_optimizer_and_custom_config_override():
     assert OptimizerTrainer.OPTIMIZER is AdamW
 

@@ -38,7 +38,7 @@ class Chat(InferenceJob[ChatConfig, GPT]):
     def config(cls) -> List[Any]:
         return [ChatConfig, TokenizerConfig]
 
-    def _generate(
+    def _respond(
         self, tok: Any, inp: Union[str, ChatTemplate]
     ) -> tuple[List[int], str]:
         [gen_ids] = self.rollout(
@@ -78,7 +78,7 @@ class Chat(InferenceJob[ChatConfig, GPT]):
             if not prompt.strip():
                 continue
 
-            _, text = self._generate(tok, prompt)
+            _, text = self._respond(tok, prompt)
             print(text)
             print()
 
@@ -88,7 +88,7 @@ class TurnsRunMixin:
 
     Routes ChatTemplate inputs through the active tokenizer's chat-template
     API (HuggingFace ``apply_chat_template``, or ChatML for tiktoken) via
-    ``rollout``. The mixin assumes ``self`` provides ``_generate``,
+    ``rollout``. The mixin assumes ``self`` provides ``_respond``,
     ``_banner``, and an ``args.system_prompt`` config field — i.e. it is
     mixed onto a ``Chat`` (or ``Chat`` subclass) instance.
     """
@@ -113,7 +113,7 @@ class TurnsRunMixin:
                 continue
 
             history.append(ChatTurn(role="user", message=prompt))
-            _, text = self._generate(tok, history)  # type: ignore[attr-defined]
+            _, text = self._respond(tok, history)  # type: ignore[attr-defined]
             print(text)
             print()
             history.append(ChatTurn(role="assistant", message=text.strip()))

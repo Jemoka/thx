@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import jax
 import jax.numpy as jnp
+import pytest
 from omegaconf import OmegaConf
 
 from theseus.config import build, configuration
@@ -118,15 +119,16 @@ class TestKVCacheLlama:
 
 
 class TestKVCacheQwen:
-    def test_qwen(self):
+    @pytest.mark.parametrize("window", [-1, 3])
+    def test_qwen(self, window):
         from theseus.model.models.contrib.qwen import Qwen
 
         kwargs = dict(
             n_layers=2, n_embd=64, n_head=4, n_kv_head=2,
             intermediate_size=128, block_size=32, vocab_size=128,
             dropout=0.0, attn_dropout=0.0, rope_theta=1e6,
-            rms_norm_eps=1e-6, use_sliding_window=False,
-            sliding_window=-1, max_window_layers=28, bias=False,
+            rms_norm_eps=1e-6, use_sliding_window=window > 0,
+            sliding_window=window, max_window_layers=1, bias=False,
         )
         with _build_config_ctx(Qwen, kwargs):
             _kv_cache_parity(Qwen, kwargs)

@@ -71,7 +71,7 @@ class DummyInference:
         masks = [([False] * (max_len - len(seq))) + ([True] * len(seq)) for seq in seqs]
         return jnp.array(padded, dtype=jnp.int32), jnp.array(masks, dtype=jnp.bool_)
 
-    def _autoregress(
+    def _generate(
         self,
         state: DummyState,
         key: jax.Array,

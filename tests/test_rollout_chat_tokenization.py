@@ -1,22 +1,6 @@
-import flax
-import jax
-import jax.numpy as jnp
-import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-
-from theseus.base import Axis
 from theseus.data.datasets import ChatTurn
 from theseus.data.tokenizer import HuggingFaceTokenizer
-from theseus.inference.base import InferenceJob
-
-
-@flax.struct.dataclass
-class DummyState:
-    params: jax.Array
-
-
-class DummyInference:
-    pass
+from tests.test_rollout_eos import build_inference
 
 
 class FakeHFBackend:
@@ -71,50 +55,8 @@ class FakeHFBackend:
         return [self.decode(tokens) for tokens in tokens_batch]
 
 
-def _build_inference() -> DummyInference:
-    inference = DummyInference()
-    inference.replicas = 1
-    inference.local_replicas = 1
-    inference.per_device_batch_size = 2
-    inference.block_size = 8
-    inference.mesh = Mesh(np.array(jax.devices()).reshape((1,)), (Axis.BATCH,))
-    scalar_sharding = NamedSharding(inference.mesh, P())
-    inference.state = DummyState(
-        params=jax.device_put(jnp.array(0, dtype=jnp.int32), scalar_sharding)
-    )
-    inference.state_sharding = DummyState(params=scalar_sharding)
-    inference.key = jax.random.PRNGKey(0)
-    inference._rollout_chunk_jit = None
-    inference._rollout_chunk_jit_key = None
-    inference.pad = staticmethod(InferenceJob.pad)
-    inference._get_rollout_chunk_jit = InferenceJob._get_rollout_chunk_jit.__get__(
-        inference, DummyInference
-    )
-    inference.rollout = InferenceJob.rollout.__get__(inference, DummyInference)
-
-    def _autoregress(
-        state,
-        key,
-        input,
-        input_mask,
-        num_tokens,
-        temperature,
-        top_p,
-        eos_token=None,
-    ):
-        del state, key, input_mask, temperature, top_p, eos_token
-        extra = num_tokens - input.shape[-1]
-        if extra <= 0:
-            return input[:, :num_tokens]
-        generated = jnp.full((input.shape[0], extra), 777, dtype=jnp.int32)
-        return jnp.concatenate([input, generated], axis=-1)
-
-    inference._autoregress = _autoregress
-    return inference
-
-
 def test_rollout_chat_inputs_use_direct_hf_chat_tokenization():
-    inference = _build_inference()
+    inference = build_inference(batch_size=2)
     tokenizer = HuggingFaceTokenizer(FakeHFBackend())
     convos = [
         [
@@ -135,4 +77,4 @@ def test_rollout_chat_inputs_use_direct_hf_chat_tokenization():
         return_type="indices",
     )
 
-    assert out == [[11, 12, 777, 777], [21, 22, 777, 777]]
+    assert [row[:-2] for row in out] == [[11, 12], [21, 22]]

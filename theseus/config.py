@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from dataclasses import field as f
 from dataclasses import fields, is_dataclass
 from typing import Any, Union, Dict, Tuple, List, TypeVar, Generator, cast
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from flax.linen import Module as nn
 
@@ -42,7 +42,7 @@ def dedupe(seq: Any) -> Any:
 
 
 def generate_canonical_config(
-    *classes: Any, _non_recurse_cls: List[Any] = []
+    *classes: Any,
 ) -> Tuple[Dict[Any, Any], Dict[Any, Any]]:
     """generate a full configuration from components
 
@@ -53,22 +53,19 @@ def generate_canonical_config(
         Tuple[Dict[str, Any], Dict[str, Any]]: canonical field types and default values
     """
 
-    # if the type of any field is itself a dataclass, recurse into it
-    expanded_classes = []
-    for cls in classes:
-        for fld in fields(cls):
-            if is_dataclass(fld.type):
-                expanded_classes.append(fld.type)
-    if len(expanded_classes) > 0:
-        return generate_canonical_config(
-            *expanded_classes, _non_recurse_cls=list(classes)
-        )
-
-    classes = tuple(list(classes) + list(_non_recurse_cls))
+    pending = deque(classes)
+    schemas: list[type[Any]] = []
+    while pending:
+        item = pending.popleft()
+        schema = item if isinstance(item, type) else type(item)
+        if schema in schemas:
+            continue
+        schemas.append(schema)
+        pending.extend(fld.type for fld in fields(schema) if is_dataclass(fld.type))
 
     all_fields = [
         (j.metadata.get("th_config_field"), j.type)
-        for i in classes
+        for i in schemas
         for j in fields(i)
         if j.metadata.get("th_config_field") is not None
         if is_dataclass(j.type) is False
@@ -89,7 +86,7 @@ def generate_canonical_config(
             if not isinstance(j.default, dataclasses._MISSING_TYPE)
             else j.default_factory(),  # type: ignore
         )
-        for i in classes
+        for i in schemas
         for j in fields(i)
         if j.metadata.get("th_config_field") is not None
         and j.default is not j.default_factory

@@ -1,7 +1,7 @@
 # Jobs are registered via @job decorators in their definition modules.
 # See theseus.registry for the authoritative JOBS dict.
 from . import data as data  # noqa: F401
-from .models.gpt import PretrainGPT  # noqa: F401
+from .models.gpt import PretrainGPT, MaskedDiffusionGPT  # noqa: F401
 
 from .forking import PretrainThoughtbubbles  # noqa: F401
 

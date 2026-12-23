@@ -1,4 +1,5 @@
 from .base import GPT
+from .bert import Bert
 
 from .thoughtbubbles import Thoughtbubbles
 
@@ -12,6 +13,7 @@ from .contrib.gpt_neox import GPTNeoX
 
 __all__ = [
     "GPT",
+    "Bert",
     "Thoughtbubbles",
     "Qwen",
     "Qwen3_5",

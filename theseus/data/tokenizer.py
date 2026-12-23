@@ -14,6 +14,11 @@ class Tokenizer(Protocol):
     @property
     def eot_token(self) -> int: ...
 
+    @property
+    def vocab_size(self) -> Optional[int]:
+        """Number of token IDs encoding can produce; None when unbounded."""
+        ...
+
     def encode(self, text: str, allowed_special: Any = "all") -> list[int]: ...
 
     def encode_batch(
@@ -46,6 +51,10 @@ class TikTokenTokenizer:
     @property
     def eot_token(self) -> int:
         return int(getattr(self._encoding, "eot_token", 0))
+
+    @property
+    def vocab_size(self) -> Optional[int]:
+        return int(self._encoding.n_vocab)
 
     def encode(self, text: str, allowed_special: Any = "all") -> list[int]:
         if allowed_special is None:
@@ -92,6 +101,10 @@ class HuggingFaceTokenizer:
             return int(pad)
         return 0
 
+    @property
+    def vocab_size(self) -> Optional[int]:
+        return len(self._tokenizer)
+
     def encode(self, text: str, allowed_special: Any = "all") -> list[int]:
         del allowed_special
         return cast(list[int], self._tokenizer.encode(text, add_special_tokens=False))
@@ -134,6 +147,10 @@ class TrivialNumericTokenizer:
     def eot_token(self) -> int:
         return 0
 
+    @property
+    def vocab_size(self) -> Optional[int]:
+        return None
+
     def encode(self, text: str, allowed_special: Any = "all") -> list[int]:
         del allowed_special
         return [int(x) for x in text.split(" ")]
@@ -172,6 +189,10 @@ class TrivialCharacterTokenizer:
     @property
     def eot_token(self) -> int:
         return self._eot_token
+
+    @property
+    def vocab_size(self) -> Optional[int]:
+        return max(map(ord, self.charset)) + 1
 
     def encode(self, text: str, allowed_special: Any = "all") -> list[int]:
         del allowed_special

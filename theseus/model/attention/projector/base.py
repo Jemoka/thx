@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import dataclass, field as dataclass_field
-from typing import Any
+from typing import Any, cast
 
 import flax.linen as nn
 import jax
@@ -10,7 +10,7 @@ import jax.numpy as jnp
 
 from flax.linen.spmd import with_logical_constraint
 
-from theseus.config import field
+from theseus.config import configure, field
 from theseus.model.axes import Axes
 from theseus.model.module import Module
 from theseus.model.utils import using_chip
@@ -35,6 +35,76 @@ class Projections:
     payload: dict[str, Any] | None = dataclass_field(default=None, kw_only=True)
 
 
+class QKVProjectorDense(Module):
+    """Project queries, keys and values together, splitting work by head.
+
+    Apologies. Why are we reimplementing Dense in a projector?
+
+    GPT checkpoints group columns by query, key and value.
+    Here is the column order for four heads.
+
+        Q1 Q2 Q3 Q4 | K1 K2 K3 K4 | V1 V2 V3 V4
+
+    What happens if two devices split those columns in half?
+    The first device has no values. The second has no queries.
+
+    We split each group by head before multiplying.
+
+        Device 1: Q1 Q2 | K1 K2 | V1 V2
+        Device 2: Q3 Q4 | K3 K4 | V3 V4
+
+    Each device can now compute attention for its own heads.
+    We keep the weights flat for checkpoints and optimizers.
+    The compiler may still need to redistribute the weights.
+    """
+
+    n_embd: int = field("architecture/n_embd", default=2048)
+    n_head: int = field("architecture/n_head", default=16)
+    use_bias: bool = field("architecture/bias", default=True)
+
+    #### setup ####
+
+    @classmethod
+    def components(cls) -> list[type[Any]]:
+        return []
+
+    def setup(self) -> None:
+        if self.n_embd % self.n_head:
+            raise ValueError("n_head must divide n_embd")
+        self.kernel = self.param(
+            "kernel",
+            nn.with_logical_partitioning(
+                nn.initializers.normal(stddev=0.02),
+                (Axes.N_EMBD.value, Axes.N_ATTN.value),
+            ),
+            (self.n_embd, 3 * self.n_embd),
+            self._param_dtype,
+        )
+        self.bias = (
+            self.param(
+                "bias", nn.initializers.zeros, (3 * self.n_embd,), self._param_dtype
+            )
+            if self.use_bias
+            else None
+        )
+
+    #### forward ####
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        x, kernel, bias = nn.dtypes.promote_dtype(
+            x, self.kernel, self.bias, dtype=self._activation_dtype
+        )
+        kernel = kernel.reshape(self.n_embd, 3, self.n_head, -1)
+        kernel = with_logical_constraint(
+            kernel, (Axes.N_EMBD.value, None, Axes.N_ATTN.value, None)
+        )
+        packed = jnp.tensordot(x, kernel, axes=1)
+        packed = packed.reshape(*x.shape[:-1], 3 * self.n_embd)
+        if bias is not None:
+            packed += bias.reshape((1,) * (packed.ndim - 1) + (-1,))
+        return packed
+
+
 class Projector(Module):
     """GPT's packed QKV projection and output projection."""
 
@@ -43,15 +113,6 @@ class Projector(Module):
     n_layers: int = field("architecture/n_layers", default=32)
     bias: bool = field("architecture/bias", default=True)
 
-    @classmethod
-    def components(cls) -> list[type[Any]]:
-        """Collect the projector's dependencies.
-
-        Returns:
-            An empty list. GPT uses built-in dense layers.
-        """
-        return []
-
     @property
     def head_dim(self) -> int:
         """Number of features in each head."""
@@ -59,59 +120,35 @@ class Projector(Module):
             raise ValueError("n_head must divide n_embd")
         return self.n_embd // self.n_head
 
-    def _project_packed_heads(
-        self, x: jax.Array, kernel: jax.Array, dimensions: Any, *, precision: Any
-    ) -> jax.Array:
-        """Partition the weight by head before computing all three projections.
+    #### setup ####
 
-        A flat contiguous split can give a device only queries and part
-        of the keys. Expose the head axis before the dot so each device
-        computes its own Q, K and V. Dense still owns the flat checkpoint.
-        """
-        kernel = kernel.reshape(self.n_embd, 3, self.n_head, self.head_dim)
-        kernel = with_logical_constraint(
-            kernel, (Axes.N_EMBD.value, None, Axes.N_ATTN.value, None)
-        )
-        packed = jax.lax.dot_general(x, kernel, dimensions, precision=precision)
-        return packed.reshape(*x.shape[:-1], 3 * self.n_embd)
+    @classmethod
+    def components(cls) -> list[type[Any]]:
+        return [QKVProjectorDense]
 
-    def _make_projection(
-        self, width: int, *, output: bool = False, axis: Axes = Axes.N_ATTN
-    ) -> nn.Dense:
-        axes = (
-            (axis.value, Axes.N_EMBD.value)
-            if output
-            else (Axes.N_EMBD.value, axis.value)
-        )
-        std = 0.02 / math.sqrt(2 * self.n_layers) if output else 0.02
+    def setup(self) -> None:
+        """Keep the GPT checkpoint names and logical axes."""
+        self.c_attn = self.setup_projection()
+        self.c_proj = self.setup_output()
+
+    def setup_projection(self) -> Module:
+        """Build the packed query, key and value projection."""
+        return cast(Module, configure(QKVProjectorDense))
+
+    def setup_output(self, axis: Axes = Axes.N_EMBD_OUT) -> nn.Dense:
+        """Project the attended heads back to the embedding width."""
         return nn.Dense(
-            width,
+            self.n_embd,
             use_bias=self.bias,
             kernel_init=nn.with_logical_partitioning(
-                jax.nn.initializers.normal(stddev=std), axes
+                nn.initializers.normal(stddev=0.02 / math.sqrt(2 * self.n_layers)),
+                (axis.value, Axes.N_EMBD.value),
             ),
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,
         )
 
-    def flops(self, seq: int) -> float:
-        """Count packed input and output projections.
-
-        Args:
-            seq: Tokens per sequence.
-
-        Returns:
-            Floating-point operations for a forward and backward pass.
-        """
-        return float(24 * seq * self.n_embd**2)
-
-    def setup(self) -> None:
-        """Keep the GPT checkpoint names and logical axes."""
-        projection = self._make_projection(3 * self.n_embd)
-        self.c_attn = projection.clone(dot_general=self._project_packed_heads)
-        self.c_proj = self._make_projection(
-            self.n_embd, output=True, axis=Axes.N_EMBD_OUT
-        )
+    #### forward ####
 
     def __call__(self, *args: Any, **kwargs: Any) -> Projections:
         """Use input() or output() to choose a projection.
@@ -156,3 +193,16 @@ class Projector(Module):
             Token vectors shaped [batch, tokens, features].
         """
         return self.c_proj(y.reshape(*y.shape[:2], -1))
+
+    #### instrumentation ####
+
+    def flops(self, seq: int) -> float:
+        """Count packed input and output projections.
+
+        Args:
+            seq: Tokens per sequence.
+
+        Returns:
+            Floating-point operations for a forward and backward pass.
+        """
+        return float(24 * seq * self.n_embd**2)

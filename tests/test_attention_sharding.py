@@ -156,6 +156,7 @@ def test_distributed_kernel_lowering(backend, chip, platform, marker, width, mon
 @pytest.mark.parametrize("bias", [False, True])
 def test_packed_heads_keep_checkpoint_layout(bias):
     """A flat checkpoint produces the same per-head QKV on renamed mesh axes."""
+    from theseus.config import build, configuration, configure
     from theseus.model.attention.projector import Projector
 
     if jax.device_count() < 4:
@@ -163,16 +164,23 @@ def test_packed_heads_keep_checkpoint_layout(bias):
     mesh = jax.make_mesh((2, 2), ("examples", "heads"), devices=jax.devices()[:4],
                          axis_types=(jax.sharding.AxisType.Auto,) * 2)
     x = jax.random.normal(jax.random.key(0), (4, 32, 64))
-    layer = Projector(n_head=8, n_embd=64, bias=bias, activation_dtype="float32")
-    params = layer.init(jax.random.key(1), x, None, method=layer.input)
+    cfg = build(*Projector.gather())
+    cfg.architecture.n_head = 8
+    cfg.architecture.n_embd = 64
+    cfg.architecture.bias = bias
+    cfg.architecture.dtype.activation = "float32"
+    with configuration(cfg):
+        layer = configure(Projector)
+        params = layer.init(jax.random.key(1), x, None, method=layer.input)
     weights = params["params"]["c_attn"]
+    assert ("bias" in weights) == bias
     kernel = weights["kernel"].value
     assert kernel.shape == (64, 192)
     expected = x @ kernel
     if bias:
         expected += weights["bias"]
     expected = expected.reshape(4, 32, 3, 8, 8)
-    with jax.set_mesh(mesh), nn.logical_axis_rules(RULES):
+    with configuration(cfg), jax.set_mesh(mesh), nn.logical_axis_rules(RULES):
         output = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("examples", None, "heads", None))
         project = jax.jit(lambda params, x: layer.apply(params, x, None, method=layer.input),
                           out_shardings=output)

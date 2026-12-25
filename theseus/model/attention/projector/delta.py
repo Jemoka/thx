@@ -38,6 +38,10 @@ class GatedDeltaProjector(Projector):
     value_dim: int = field("architecture/linear_value_head_dim", default=128)
     kernel_size: int = field("architecture/linear_conv_kernel_dim", default=4)
 
+    @classmethod
+    def components(cls) -> list[type[Any]]:
+        return []
+
     @property
     def _packed_width(self) -> int:
         return 2 * self.key_heads * self.key_dim + self.n_head * self.value_dim

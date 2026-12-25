@@ -2,9 +2,11 @@
 
 from typing import Any, Literal
 
+import flax.linen as nn
 import jax
 
 from theseus.config import configure, field
+from theseus.model.axes import Axes
 from theseus.model.layers.rmsnorm import RMSNorm
 from theseus.model.layers.rope import RotaryPosEncoding
 from .base import Projector, Projections
@@ -29,15 +31,6 @@ class GroupedProjector(Projector):
 
     qk_head_norm: bool = field("architecture/qk_head_norm", default=False)
 
-    @classmethod
-    def components(cls) -> list[type[Any]]:
-        """Collect settings for per-head normalization.
-
-        Returns:
-            The RMS normalization class.
-        """
-        return [RMSNorm]
-
     @property
     def query_projection_width(self) -> int:
         """Total number of features produced by the query projection."""
@@ -55,29 +48,25 @@ class GroupedProjector(Projector):
         """Number of distinct key and value heads. A value of -1 uses one per query head."""
         return self.n_head if self.n_kv_head == -1 else self.n_kv_head
 
-    def flops(self, seq: int) -> float:
-        """Count query, shared key, shared value and output projections.
+    #### setup ####
 
-        Args:
-            seq: Tokens per sequence.
+    @classmethod
+    def components(cls) -> list[type[Any]]:
+        """List other classes whose settings Theseus should collect.
 
         Returns:
-            Floating-point operations for a forward and backward pass.
+            RMSNorm supplies settings for query and key normalization.
         """
-        width = (
-            self.query_projection_width
-            + (2 * self.kv_heads + self.n_head) * self.head_dim
-        )
-        return float(6 * seq * self.n_embd * width)
+        return [RMSNorm]
 
     def setup(self) -> None:
         """Keep separate projection names so existing HF checkpoints load directly."""
         if self.kv_heads < 1 or self.n_head % self.kv_heads:
             raise ValueError("KV heads must divide query heads")
-        self.q_proj = self._make_projection(self.query_projection_width)
-        self.k_proj = self._make_projection(self.kv_heads * self.head_dim)
-        self.v_proj = self._make_projection(self.kv_heads * self.head_dim)
-        self.o_proj = self._make_projection(self.n_embd, output=True)
+        self.q_proj = self.setup_head_projection(self.query_projection_width)
+        self.k_proj = self.setup_head_projection(self.kv_heads * self.head_dim)
+        self.v_proj = self.setup_head_projection(self.kv_heads * self.head_dim)
+        self.o_proj = self.setup_output(Axes.N_ATTN)
         if self.qk_head_norm:
             self.q_norm = configure(RMSNorm, ndim=self.head_dim, centered=True)
             self.k_norm = configure(RMSNorm, ndim=self.head_dim, centered=True)
@@ -88,17 +77,20 @@ class GroupedProjector(Projector):
             rope_scaling=self.rope_scaling or None,
         )
 
-    def _project_qkv(self, x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        q = self.q_proj(x).reshape(*x.shape[:2], self.n_head, -1)
-        kv_shape = (*x.shape[:2], self.kv_heads, self.head_dim)
-        return q, self.k_proj(x).reshape(kv_shape), self.v_proj(x).reshape(kv_shape)
+    def setup_head_projection(self, width: int) -> nn.Dense:
+        """Build one query, key or value projection."""
+        return nn.Dense(
+            width,
+            use_bias=self.bias,
+            kernel_init=nn.with_logical_partitioning(
+                nn.initializers.normal(stddev=0.02),
+                (Axes.N_EMBD.value, Axes.N_ATTN.value),
+            ),
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
+        )
 
-    def _normalize_and_rotate(
-        self, q: jax.Array, k: jax.Array, positions: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
-        if self.qk_head_norm:
-            q, k = self.q_norm(q), self.k_norm(k)
-        return self.rope(q, k, t=positions)
+    #### forward ####
 
     def input(self, x: jax.Array, positions: jax.Array, **kwargs: Any) -> Projections:
         """Project grouped heads and apply rotary positions.
@@ -125,3 +117,32 @@ class GroupedProjector(Projector):
             Token vectors shaped [batch, tokens, features].
         """
         return self.o_proj(y.reshape(*y.shape[:2], -1))
+
+    def _project_qkv(self, x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        q = self.q_proj(x).reshape(*x.shape[:2], self.n_head, -1)
+        kv_shape = (*x.shape[:2], self.kv_heads, self.head_dim)
+        return q, self.k_proj(x).reshape(kv_shape), self.v_proj(x).reshape(kv_shape)
+
+    def _normalize_and_rotate(
+        self, q: jax.Array, k: jax.Array, positions: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        if self.qk_head_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
+        return self.rope(q, k, t=positions)
+
+    #### instrumentation ####
+
+    def flops(self, seq: int) -> float:
+        """Count query, shared key, shared value and output projections.
+
+        Args:
+            seq: Tokens per sequence.
+
+        Returns:
+            Floating-point operations for a forward and backward pass.
+        """
+        width = (
+            self.query_projection_width
+            + (2 * self.kv_heads + self.n_head) * self.head_dim
+        )
+        return float(6 * seq * self.n_embd * width)

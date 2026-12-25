@@ -151,11 +151,12 @@ For 128,256 words we used 8 sequences of 2,048 tokens with 2,048 features.
 For 32,768 words we used 4 sequences of 8,192 tokens with 1,024 features.
 Both DP and FSDP split the batch. FSDP also shards the stored weights.
 For two GPUs, dp_ranklocal_size was half the batch size.
-Each device projects up to 4,096 tokens and computes loss on 256 at a time.
+These measurements used 4,096 tokens per projection and 256 per loss chunk.
 On two GPUs we used PyTorch collectives around Megatron's projection and TE loss.
 """
 
 from functools import partial
+import math
 
 import jax
 from jax import lax
@@ -167,8 +168,8 @@ from theseus.model.axes import Axes, get_local_size_for
 # The outer scan projects this many tokens per device onto the full vocabulary.
 NUM_TOKENS_PER_PROJECTION_CHUNK = 4096
 
-# The inner scan computes softmax and cross-entropy for this many tokens per device.
-NUM_TOKENS_PER_LOSS_CHUNK = 256
+# Two loss chunks per projection keep the temporary logits buffer small.
+NUM_TOKENS_PER_LOSS_CHUNK = 2048
 
 
 def unembed(
@@ -268,6 +269,10 @@ def fwd(
         raise ValueError("dp_ranklocal_size must be positive")
     chunk_size = max(1, NUM_TOKENS_PER_PROJECTION_CHUNK // local_batch)
     loss_chunk_size = max(1, NUM_TOKENS_PER_LOSS_CHUNK // local_batch)
+    # Avoid a partial loss chunk in every projection without adding a projection.
+    aligned = chunk_size - chunk_size % loss_chunk_size
+    if aligned and math.ceil(length / aligned) == math.ceil(length / chunk_size):
+        chunk_size = aligned
     scale = 1.0 / jnp.maximum(1, (labels != -1).sum()).astype(jnp.float32)
 
     def project(

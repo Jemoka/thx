@@ -134,6 +134,19 @@ def test_local_chunk_sizes(monkeypatch, axes, projection, loss):
     assert f"tensor<8x{loss}x17xf32>" in program
 
 
+@pytest.mark.parametrize("length,projection", [(12, 4), (15, 5)])
+def test_projection_alignment(monkeypatch, length, projection):
+    """Fit two complete loss chunks unless that would add a projection."""
+    monkeypatch.setattr(unembed, "NUM_TOKENS_PER_PROJECTION_CHUNK", 16)
+    monkeypatch.setattr(unembed, "NUM_TOKENS_PER_LOSS_CHUNK", 8)
+    # Three examples give five positions per projection and two per loss chunk.
+    x = jax.ShapeDtypeStruct((3, length, 4), jnp.float32)
+    w = jax.ShapeDtypeStruct((17, 4), jnp.float32)
+    t = jax.ShapeDtypeStruct((3, length), jnp.int32)
+    program = jax.jit(unembed.unembed).lower(x, w, t).as_text()
+    assert f"tensor<3x{projection}x17xf32>" in program
+
+
 @pytest.mark.parametrize("batch_axes", ["examples", ("examples", "replicas")])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 def test_unembed_sharded_batch(monkeypatch, batch_axes, dtype):

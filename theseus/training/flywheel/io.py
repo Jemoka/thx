@@ -29,6 +29,7 @@ immutable; ordinary sequential file reads are sufficient for a full-file scan.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from time import perf_counter
 import os
 from typing import BinaryIO
@@ -56,6 +57,31 @@ def read_ranges(
             error = exc
     if error is not None:
         raise error
+
+
+def validation_bytes(directory: Path, suffix: str = "bin") -> int:
+    """Count bytes in a validation file distinct from the training file."""
+    path = directory / f"val.{suffix}"
+    if not path.is_file() or any(
+        path.samefile(train) for train in directory.glob("train*.bin")
+    ):
+        return 0
+    return path.stat().st_size
+
+
+def has_rows(
+    directory: Path, shape: list[int], block_size: int, suffix: str = "bin"
+) -> bool:
+    """Check the validation tokens and mask against their declared row layout."""
+    if len(shape) != 2 or shape[0] <= 0 or shape[1] < block_size:
+        return False
+    count = shape[0] * shape[1]
+    mask = directory / f"val.{suffix}.mask"
+    return (
+        validation_bytes(directory, suffix) == count * np.dtype(np.uint32).itemsize
+        and mask.is_file()
+        and mask.stat().st_size == count
+    )
 
 
 class RowReader:

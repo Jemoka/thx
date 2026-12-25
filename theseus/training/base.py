@@ -232,7 +232,11 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         logger.debug("TRAINER | Initializing Batch Config")
         self._init_batch_config(topology)
         logger.debug("TRAINER | Hydrating Data Loaders")
-        self._init_data(spec)
+        try:
+            self._init_data(spec)
+        except Exception:
+            self.finish()
+            raise
 
     #### initialization ####
 
@@ -296,14 +300,18 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 * self.args.block_size,
             )
 
-    def _init_data(self, spec: ExecutionSpec) -> None:
-        """Initialize dataset strategy and data loaders."""
-        # make dataset strategy
-        self.strategy = Strategy(
+    def _data_strategy(self, spec: ExecutionSpec, mixture: list[Sampling]) -> Strategy:
+        return Strategy(
             spec,
             self.args.block_size,
-            self._normalize_ds(self.DATASET),
+            mixture,
+            require_validation=self.args.validate,
+            vocab_size=getattr(self.model, "vocab_size", None),
         )
+
+    def _init_data(self, spec: ExecutionSpec) -> None:
+        """Initialize dataset strategy and data loaders."""
+        self.strategy = self._data_strategy(spec, self._normalize_ds(self.DATASET))
         self.train_dl = self.strategy.get_async_batches(
             self.per_device_batch_size * self.local_replicas * self.accumulate_steps,
             split="train",

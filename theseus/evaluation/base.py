@@ -969,7 +969,7 @@ class PerplexityComparisonEvaluation(Evaluation):
             x_batch, mask_batch, prefix_len_batch = batch
 
             y_batch = jnp.roll(x_batch, -1, axis=-1)
-            y_batch = y_batch.at[:, -1].set(0)
+            y_batch = y_batch.at[:, -1].set(-1)
 
             seq_len = x_batch.shape[-1]
             num_real_tokens = jnp.sum(
@@ -979,8 +979,8 @@ class PerplexityComparisonEvaluation(Evaluation):
 
             seq_positions = jnp.arange(seq_len)[None, :]
             prefix_end = content_start + prefix_len_batch[:, None]
-            is_padding_or_prefix = seq_positions < prefix_end
-            y_batch = jnp.where(is_padding_or_prefix, -1, y_batch)
+            score_next = mask_batch & (seq_positions + 1 >= prefix_end)
+            y_batch = jnp.where(score_next, y_batch, -1)
 
             with (
                 jax.sharding.use_abstract_mesh(inference.mesh.abstract_mesh),

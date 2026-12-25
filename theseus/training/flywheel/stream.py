@@ -40,13 +40,7 @@ def batches(
     """
     if batch_size <= 0 or start < 0:
         raise ValueError("Batch size must be positive and sequence nonnegative")
-    plan_size = max(
-        PLAN_SAMPLES,
-        *(
-            min(dataset._size(split), getattr(dataset, "_window_rows", 0))
-            for dataset in datasets
-        ),
-    )
+    plan_size = max(PLAN_SAMPLES, *(dataset._plan_size(split) for dataset in datasets))
     rank, hosts = jax.process_index(), jax.process_count()
     position = (start * hosts + rank) * batch_size
     plan_number = -1

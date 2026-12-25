@@ -238,3 +238,20 @@ class TestEvalPadding:
         inference = DummyInference(batch_unit=8, block_size=8)
         score = ToyComparisonEval()(inference, tokenizer)
         assert score == 1.0
+
+
+def test_one_token_answers_use_the_last_prompt_prediction():
+    class Predictor(DummyInference):
+        def forward(self, state, params, batch, key, deterministic):
+            x, _, _ = batch
+            table = jnp.zeros((self.vocab_size, self.vocab_size))
+            table = table.at[prompt, chosen].set(8.0)
+            table = table.at[other, 0].set(12.0)
+            return table[x], None, None
+
+    tokenizer = ToyTokenizer()
+    prompt, chosen, other = tokenizer.encode("abc")
+    task = ToyComparisonEval()
+    task.items = [("a", ["c", "b"], 1), ("aa", ["b", "c"], 0)]
+    scores = task(Predictor(), tokenizer, reduce="none")
+    np.testing.assert_array_equal(scores, [1.0, 1.0])

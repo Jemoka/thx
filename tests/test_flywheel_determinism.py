@@ -45,6 +45,51 @@ def sources(tmp_path, monkeypatch):
         ]))
 
 
+def test_validation_skips_empty_inactive_stream(sources, tmp_path):
+    path = tmp_path / "a"
+    rows = np.arange(32, dtype=np.uint32).reshape(16, 2) + 1
+    rows.tofile(path / "val.bin")
+    np.ones_like(rows, dtype=bool).tofile(path / "val.bin.mask")
+    (path / "shape.json").write_text(json.dumps({"val": rows.shape}))
+    (tmp_path / "b" / "val.bin").touch()
+
+    active = [Sampling(A, 1, "padded")]
+    mixed = Strategy(sources, 1, [*active, Sampling(B, 0, "pmd")], require_validation=True)
+    expected = Strategy(sources, 1, active, require_validation=True)
+    np.testing.assert_array_equal(mixed.get_batch(40, "val")["x"], expected.get_batch(40, "val")["x"])
+
+
+def test_validation_rejects_a_link_to_training_data(sources, tmp_path):
+    path = tmp_path / "a"
+    (path / "val.bin").hardlink_to(path / "train.bin")
+    with pytest.raises(ValueError, match="validation.*[/]a"):
+        Strategy(sources, 8, [Sampling(A, 1, "pmd")], require_validation=True)
+
+
+@pytest.mark.parametrize("style", ["pmd", "padded", "contrastive"])
+def test_validation_requires_complete_active_splits(sources, tmp_path, style):
+    path = tmp_path / "a"
+    rows = np.arange(18, dtype=np.uint32).reshape(2, 9)
+    sides = ["pos", "neg"] if style == "contrastive" else []
+    shape = {side: rows.shape for side in sides} if sides else rows.shape
+    (path / "shape.json").write_text(json.dumps({"val": shape}))
+    for side in [f".{side}" for side in sides] or [""]:
+        rows.tofile(path / f"val{side}.bin")
+        if style != "pmd":
+            np.ones_like(rows, dtype=bool).tofile(path / f"val{side}.bin.mask")
+
+    active = [Sampling(A, 1, style), Sampling(B, 0, style)]
+    strategy = Strategy(sources, 8, active, require_validation=True)
+    assert strategy.get_batch(2, "val")["pos" if sides else "x"].max() < 18
+    with pytest.raises(ValueError, match="validation.*[/]b"):
+        Strategy(sources, 8, [Sampling(A, .5, style), Sampling(B, .5, style)],
+                 require_validation=True)
+    damaged = {"pmd": "val.bin", "padded": "val.bin.mask", "contrastive": "val.neg.bin.mask"}
+    (path / damaged[style]).write_bytes(b"")
+    with pytest.raises(ValueError, match="validation.*[/]a"):
+        Strategy(sources, 8, active, require_validation=True)
+
+
 @pytest.mark.parametrize("style", ["pmd", "padded"])
 def test_repeat_tick_resume_and_mixture(sources, style):
     def make(node, seed=17):
@@ -297,3 +342,31 @@ def test_async_host_partitions_replay_after_topology_change(sources, monkeypatch
             for expected, actual in zip(whole, combined):
                 for key in expected:
                     np.testing.assert_array_equal(actual[key], expected[key])
+
+
+@pytest.mark.parametrize(
+    ("style", "field"),
+    [("pmd", "y"), ("padded", "y"), ("contrastive", "pos"), ("contrastive", "neg")],
+)
+def test_prefetch_rejects_out_of_vocab_token(sources, tmp_path, style, field):
+    path = tmp_path / "a"
+    row = np.full(9, 31, dtype=np.uint32)
+    if style == "contrastive":
+        shape = {"pos": [1, 9], "neg": [1, 9]}
+        row.tofile(path / "train.pos.bin")
+        row.tofile(path / "train.neg.bin")
+        target = path / f"train.{field}.bin"
+    else:
+        shape = [1, 9]
+        target = path / "train.bin"
+    (path / "shape.json").write_text(json.dumps({"train": shape}))
+    row[-1] = 32
+    row.tofile(target)
+
+    strategy = Strategy(sources, 8, [Sampling(A, 1, style)], vocab_size=32)
+    loader = strategy.get_async_batches(1)
+    try:
+        with pytest.raises(ValueError, match=f"train {field} token ID 32"):
+            loader.get_batch()
+    finally:
+        loader.close()

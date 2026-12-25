@@ -46,7 +46,15 @@ class Strategy:
 
         return [schema for sample in mixture for schema in sample.dataset.config()]
 
-    def __init__(self, spec: ExecutionSpec, block_size: int, mixture: list[Sampling]):
+    def __init__(
+        self,
+        spec: ExecutionSpec,
+        block_size: int,
+        mixture: list[Sampling],
+        *,
+        require_validation: bool = False,
+        vocab_size: int | None = None,
+    ):
         self.spec = spec
         self.block_size = block_size
 
@@ -96,6 +104,11 @@ class Strategy:
                 ds = MemmapDataset(
                     spec, block_size, sampling.dataset.DATASET_KEY, suffix
                 )
+            if require_validation and sampling.rate > 0 and not ds.has_validation():
+                raise ValueError(
+                    f"Missing or incomplete validation split for {ds.path}"
+                )
+            ds.vocab_size = vocab_size
             self.datasets.append(ds)
 
         if DatasetStyle.CONTRASTIVE.value in styles_lower and any(

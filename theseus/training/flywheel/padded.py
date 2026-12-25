@@ -12,7 +12,7 @@ import numpy as np
 
 from theseus.base.job import ExecutionSpec
 from theseus.training.flywheel.dataset import Dataset
-from theseus.training.flywheel.io import RowReader
+from theseus.training.flywheel.io import RowReader, has_rows
 
 
 class PaddedDataset(Dataset):
@@ -34,6 +34,9 @@ class PaddedDataset(Dataset):
             self.shape = json.load(f)
 
         self.has_val = (path / "val.bin").exists()
+
+    def has_validation(self) -> bool:
+        return has_rows(self.path, self.shape.get("val", []), self.block_size)
 
     def _size(self, split: str) -> int:
         if split == "val" and not self.has_val:

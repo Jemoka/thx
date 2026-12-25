@@ -12,7 +12,7 @@ import numpy as np
 
 from theseus.base.job import ExecutionSpec
 from theseus.training.flywheel.dataset import Dataset
-from theseus.training.flywheel.io import read_ranges
+from theseus.training.flywheel.io import read_ranges, validation_bytes
 
 BYTES_PER_BLOCK = 4 * 1024 * 1024  # 4MB block size
 BUFFER_BLOCKS = 64  # Number of blocks to buffer (256MB total, ~64M tokens)
@@ -35,6 +35,10 @@ class MemmapDataset(Dataset):
         self.has_val = (path / "val.bin").exists()
         self._buffers: dict[str, tuple[int, np.ndarray, np.ndarray, np.ndarray]] = {}
 
+    def has_validation(self) -> bool:
+        size = validation_bytes(self.path)
+        return self._rows(size) > 0 and size % np.dtype(np.uint32).itemsize == 0
+
     def _get_memmap(self, split: str) -> np.memmap:
         """Get or create memmap for the given split."""
         if split == "train":
@@ -52,10 +56,23 @@ class MemmapDataset(Dataset):
         assert result is not None
         return result
 
+    def _split(self, split: str) -> str:
+        return "train" if split == "val" and not self.has_val else split
+
+    def _rows(self, nbytes: int) -> int:
+        tokens = nbytes // np.dtype(np.uint32).itemsize
+        return max(0, (tokens - 1) // self.block_size)
+
+    def _plan_size(self, split: str) -> int:
+        path = self.path / f"{self._split(split)}.bin"
+        return (
+            min(self._window_rows, self._rows(path.stat().st_size))
+            if path.is_file()
+            else 0
+        )
+
     def _size(self, split: str) -> int:
-        if split == "val" and not self.has_val:
-            split = "train"
-        size = (len(self._get_memmap(split)) - 1) // self.block_size
+        size = self._rows(self._get_memmap(self._split(split)).nbytes)
         if size < 1:
             raise ValueError(f"Dataset too small for block_size={self.block_size}")
         return size
@@ -101,8 +118,7 @@ class MemmapDataset(Dataset):
         )
 
     def _read_rows(self, ix: np.ndarray, split: str) -> dict[str, np.ndarray]:
-        if split == "val" and not self.has_val:
-            split = "train"
+        split = self._split(split)
         rows = self._window_rows
         data = self._get_memmap(split)
         x = np.empty((len(ix), self.block_size), dtype=np.int64)

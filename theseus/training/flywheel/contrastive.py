@@ -13,7 +13,7 @@ import numpy as np
 
 from theseus.base.job import ExecutionSpec
 from theseus.training.flywheel.dataset import Dataset
-from theseus.training.flywheel.io import RowReader
+from theseus.training.flywheel.io import RowReader, has_rows
 
 
 class ContrastivePaddedDataset(Dataset):
@@ -43,6 +43,18 @@ class ContrastivePaddedDataset(Dataset):
         }
 
         self.has_val = (path / "val.pos.bin").exists()
+
+    def has_validation(self) -> bool:
+        shapes = self.shape.get("val", {})
+        return (
+            all(
+                has_rows(
+                    self.path, shapes.get(side, []), self.block_size, f"{side}.bin"
+                )
+                for side in ("pos", "neg")
+            )
+            and shapes["pos"][0] == shapes["neg"][0]
+        )
 
     def _load_split(
         self, split: str

@@ -302,11 +302,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
 
     def _data_strategy(self, spec: ExecutionSpec, mixture: list[Sampling]) -> Strategy:
         return Strategy(
-            spec,
-            self.args.block_size,
-            mixture,
-            require_validation=self.args.validate,
-            vocab_size=getattr(self.model, "vocab_size", None),
+            spec, self.args.block_size, mixture, require_validation=self.args.validate
         )
 
     def _init_data(self, spec: ExecutionSpec) -> None:

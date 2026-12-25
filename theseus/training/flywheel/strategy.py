@@ -53,7 +53,6 @@ class Strategy:
         mixture: list[Sampling],
         *,
         require_validation: bool = False,
-        vocab_size: int | None = None,
     ):
         self.spec = spec
         self.block_size = block_size
@@ -108,7 +107,6 @@ class Strategy:
                 raise ValueError(
                     f"Missing or incomplete validation split for {ds.path}"
                 )
-            ds.vocab_size = vocab_size
             self.datasets.append(ds)
 
         if DatasetStyle.CONTRASTIVE.value in styles_lower and any(

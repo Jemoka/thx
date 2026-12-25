@@ -342,31 +342,3 @@ def test_async_host_partitions_replay_after_topology_change(sources, monkeypatch
             for expected, actual in zip(whole, combined):
                 for key in expected:
                     np.testing.assert_array_equal(actual[key], expected[key])
-
-
-@pytest.mark.parametrize(
-    ("style", "field"),
-    [("pmd", "y"), ("padded", "y"), ("contrastive", "pos"), ("contrastive", "neg")],
-)
-def test_prefetch_rejects_out_of_vocab_token(sources, tmp_path, style, field):
-    path = tmp_path / "a"
-    row = np.full(9, 31, dtype=np.uint32)
-    if style == "contrastive":
-        shape = {"pos": [1, 9], "neg": [1, 9]}
-        row.tofile(path / "train.pos.bin")
-        row.tofile(path / "train.neg.bin")
-        target = path / f"train.{field}.bin"
-    else:
-        shape = [1, 9]
-        target = path / "train.bin"
-    (path / "shape.json").write_text(json.dumps({"train": shape}))
-    row[-1] = 32
-    row.tofile(target)
-
-    strategy = Strategy(sources, 8, [Sampling(A, 1, style)], vocab_size=32)
-    loader = strategy.get_async_batches(1)
-    try:
-        with pytest.raises(ValueError, match=f"train {field} token ID 32"):
-            loader.get_batch()
-    finally:
-        loader.close()

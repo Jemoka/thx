@@ -12,7 +12,6 @@ from .stream import batches
 
 class Dataset(ABC):
     path: Path
-    vocab_size: int | None = None
 
     @abstractmethod
     def has_validation(self) -> bool:
@@ -61,10 +60,13 @@ class Dataset(ABC):
         each row's position directly. Valid batches keep the bulk read path.
         """
         values = self._read_rows(indices, split)
-        fields = ("pos", "neg") if "pos" in values else ("x", "y")
         if seed is not None:
             for attempt in range(11):
-                x, y = (values[field] for field in fields)
+                x, y = (
+                    (values["pos"], values["neg"])
+                    if "pos" in values
+                    else (values["x"], values["y"])
+                )
                 axes = tuple(range(1, x.ndim))
                 invalid = ~x.any(axis=axes) & ~y.any(axis=axes)
                 if not invalid.any():
@@ -91,14 +93,6 @@ class Dataset(ABC):
                     replacement = self._read_rows(indices[slots], split)
                     for key in values:
                         values[key][rows[slots]] = replacement[key]
-        if self.vocab_size is not None:
-            for field in fields:
-                largest = values[field].max()
-                if largest >= self.vocab_size:
-                    raise ValueError(
-                        f"{self.path}: {split} {field} token ID {largest} is outside "
-                        f"the model vocabulary of {self.vocab_size} tokens"
-                    )
         return values
 
     def get_batch(self, batch_size: int, split: str = "train") -> dict[str, np.ndarray]:

@@ -131,10 +131,12 @@ def main() -> None:
                     "vocab_size": cfg.vocab_size,
                     "dropout": 0.0,
                     "attn_dropout": float(cfg.attention_dropout),
-                    "rope_theta": float(rope_params.get("rope_theta", 10000.0)),
-                    "partial_rotary_factor": float(
-                        rope_params.get("partial_rotary_factor", 1.0)
-                    ),
+                    "pos_embed": {
+                        "rope_theta": float(rope_params.get("rope_theta", 10000.0)),
+                        "partial_rotary_factor": float(
+                            rope_params.get("partial_rotary_factor", 1.0)
+                        ),
+                    },
                     "rms_norm_eps": float(cfg.rms_norm_eps),
                     "bias": False,
                     "attention_bias": bool(cfg.attention_bias),

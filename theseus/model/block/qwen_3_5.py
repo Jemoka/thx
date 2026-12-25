@@ -1,87 +1,70 @@
-"""Qwen 3.5 hybrid decoder block.
+"""Qwen 3.5 full and linear attention decoder blocks."""
 
-Each layer's ``layer_type`` selects the token mixer:
-  * ``"full_attention"``: ``GroupedSelfAttention`` with Q-output gate and
-    per-head Q/K RMSNorm.
-  * ``"linear_attention"``: ``GatedDeltaNet``.
-
-The MLP is set by the model — subclasses override ``_make_mlp`` to swap in a
-MoE for the 35B-A3B variant.
-"""
-
-from typing import Any, List, Optional, Type
+from typing import Any, List, Type, cast
 
 import jax
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import configure
-from theseus.model.attention.gated_delta import GatedDeltaNet
-from theseus.model.attention.grouped import GroupedSelfAttention
+from theseus.model.attention import Attention, GatedDeltaNet, Qwen35Attention
 from theseus.model.layers import QwenMLP, RMSNorm
 from theseus.model.moe.shared import SharedGatedMoE
 from theseus.model.module import Module
 
 
 class Qwen3_5DecoderBlock(Module):
-    """Dense decoder block. Layer type is fixed at construction time."""
-
-    layer_type: str = "full_attention"
+    """Full attention with a dense feed-forward layer."""
 
     @classmethod
     def components(cls) -> List[Type[Any]]:
-        return [RMSNorm, GroupedSelfAttention, GatedDeltaNet, QwenMLP]
+        return [RMSNorm, Qwen35Attention, QwenMLP]
 
     @property
     def sharding(self) -> ShardingPlan:
         return ShardingPlan(tp=[])
-
-    def _make_mlp(self) -> Any:
-        return configure(QwenMLP)
 
     def flops(self, seq: int) -> float:
         return float(self.attn.flops(seq) + self.mlp.flops(seq))
 
     def setup(self) -> None:
         self.rms_1 = configure(RMSNorm, centered=True)
-        if self.layer_type == "linear_attention":
-            self.attn = configure(GatedDeltaNet)
-        else:
-            self.attn = configure(
-                GroupedSelfAttention, q_output_gate=True, qk_head_norm=True
-            )
+        self.attn = self.setup_attention()
         self.rms_2 = configure(RMSNorm, centered=True)
-        self.mlp = self._make_mlp()
+        self.mlp = self.setup_mlp()
 
-    def __call__(
-        self,
-        x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        deterministic: bool = False,
-        positions: Optional[jax.Array] = None,
-        cache_max_len: Optional[int] = None,
-    ) -> jax.Array:
-        h = self.rms_1(x)
-        h = self.attn(
-            h,
-            padding_mask=padding_mask,
-            deterministic=deterministic,
-            positions=positions,
-            cache_max_len=cache_max_len,
-        )
-        x = x + h
+    def setup_attention(self) -> Attention:
+        return cast(Attention, configure(Qwen35Attention))
 
-        h = self.rms_2(x)
-        h = self.mlp(h, deterministic=deterministic)
-        x = x + h
+    def setup_mlp(self) -> Module:
+        return cast(Module, configure(QwenMLP))
+
+    def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
+        x = x + self.attn(self.rms_1(x), **kwargs)
+        x = x + self.mlp(self.rms_2(x), **kwargs)
         return x
 
 
-class Qwen3_5MoEDecoderBlock(Qwen3_5DecoderBlock):
-    """Same hybrid attention layout as the dense block; MoE FFN instead of MLP."""
+class Qwen3_5LinearDecoderBlock(Qwen3_5DecoderBlock):
+    """Gated DeltaNet with a dense feed-forward layer."""
 
     @classmethod
     def components(cls) -> List[Type[Any]]:
-        return [RMSNorm, GroupedSelfAttention, GatedDeltaNet, SharedGatedMoE]
+        return [*super().components(), GatedDeltaNet]
 
-    def _make_mlp(self) -> Any:
-        return configure(SharedGatedMoE)
+    def setup_attention(self) -> Attention:
+        return cast(Attention, configure(GatedDeltaNet))
+
+
+class Qwen3_5MoEDecoderBlock(Qwen3_5DecoderBlock):
+    """Full attention with a shared expert and routed experts."""
+
+    @classmethod
+    def components(cls) -> List[Type[Any]]:
+        return [RMSNorm, Qwen35Attention, SharedGatedMoE]
+
+    def setup_mlp(self) -> Module:
+        return cast(Module, configure(SharedGatedMoE))
+
+
+class Qwen3_5LinearMoEDecoderBlock(Qwen3_5LinearDecoderBlock, Qwen3_5MoEDecoderBlock):
+    """Gated DeltaNet with a shared expert and routed experts."""

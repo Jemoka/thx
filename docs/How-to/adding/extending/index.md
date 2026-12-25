@@ -18,9 +18,10 @@ evaluations, and analyses, or change its forward computation.
 | Change | Inherit from | Guide |
 |---|---|---|
 | Define a configurable model building block | `Module` | [Module contract](module.md) |
+| Choose the block at each depth | `GPT` | [`setup_blocks()`](gpt.md#replace-the-block) |
 | Change embeddings, layer execution, logits, or loss | `GPT` | [GPT](gpt.md) |
 | Change sublayers and residual connections | `Block` | [Transformer blocks](block.md) |
-| Change Q/K/V projections, masks, or attention computation | `SelfAttention` | [Attention](attention.md) |
+| Combine attention components or add a backend | `Attention` or `Builtin` | [Attention](attention/index.md) |
 | Change the feed-forward computation | `MLP` | [MLP](mlp.md) |
 | Change expert selection or expert implementations | `MoE` | [Mixture of experts](moe.md) |
 

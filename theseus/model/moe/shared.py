@@ -101,7 +101,9 @@ class SharedGatedMoE(MoE):
         top_val = top_val / jnp.sum(top_val, axis=-1, keepdims=True)
         return top_val, top_idx
 
-    def __call__(self, x: jax.Array, deterministic: bool = False) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, deterministic: bool = False, **kwargs: Any
+    ) -> jax.Array:
         b, t, h = x.shape
         flat_x = x.reshape(b * t, h)
 
@@ -109,6 +111,6 @@ class SharedGatedMoE(MoE):
         gate = jax.nn.sigmoid(self.shared_expert_gate(flat_x).astype(jnp.float32))
         shared = gate.astype(shared.dtype) * shared
 
-        routed: jax.Array = super().__call__(x, deterministic)
+        routed: jax.Array = super().__call__(x, deterministic, **kwargs)
         out: jax.Array = routed + shared.reshape(b, t, h)
         return out

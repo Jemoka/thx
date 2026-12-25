@@ -15,7 +15,7 @@ class AnalysisTrace:
     def __init__(
         self,
         trace: Callable[..., Any],
-        target: type[nn.Module],
+        target: type[nn.Module] | tuple[type[nn.Module], ...],
         select: Callable[[list[str]], str | list[str]],
         analyze: Callable[..., Any],
     ) -> None:
@@ -29,8 +29,10 @@ class AnalysisTrace:
             paths: dict[str, None] = {}
 
             def discover(next_call: Any, args: Any, kwargs: Any, context: Any) -> Any:
-                if context.method_name == "__call__" and isinstance(
-                    context.module, self.target
+                if (
+                    context.method_name == "__call__"
+                    and context.module.scope is not None
+                    and isinstance(context.module, self.target)
                 ):
                     paths["/".join(context.module.path)] = None
                 return next_call(*args, **kwargs)
@@ -38,7 +40,11 @@ class AnalysisTrace:
             with nn.intercept_methods(discover):
                 jax.eval_shape(self.trace, *args)
             if not paths:
-                raise LookupError(f"No modules matching {self.target.__name__}")
+                targets = (
+                    self.target if isinstance(self.target, tuple) else (self.target,)
+                )
+                names = ", ".join(cls.__name__ for cls in targets)
+                raise LookupError(f"No modules matching {names}")
             selected = self.select(list(paths))
             selections = [selected] if isinstance(selected, str) else selected
             if not isinstance(selections, list) or not selections:
@@ -60,6 +66,9 @@ class AnalysisTrace:
 
         def capture(next_call: Any, args: Any, kwargs: Any, context: Any) -> Any:
             nonlocal analyzing
+            # Stateless modules can run without a scope and have no path to capture.
+            if context.module.scope is None:
+                return next_call(*args, **kwargs)
             path = "/".join(context.module.path)
             if (
                 not analyzing

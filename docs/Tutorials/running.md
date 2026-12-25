@@ -137,7 +137,7 @@ with quick("/Users/houjun/theseus") as q:
 ```
 ???+ example "command output"
     ```json
-    {'architecture': {'dtype': {'param': 'float32', 'activation': 'bfloat16'}, 'n_embd': 2048, 'n_layers': 32, 'bias': True, 'dropout': 0.0, 'n_head': 16, 'block_size': 512, 'rope': True, 'vocab_size': 100288, 'instrumentation': {'residual': False, 'components': False}, 'layer_norm_eps': 1e-05, 'intermediate_size': -1}, 'eval': {'length': -1}, 'tokenizer': {'backend': 'tiktoken', 'name': 'cl100k_base', 'huggingface': {'use_fast': True, 'use_remote_code': False}}, 'data': {'suffix': '', 'fineweb': {'snapshot': 'CC-MAIN-2022-21'}}, 'optimization': {'weight_decay': 0.1, 'beta1': 0.9, 'beta2': 0.95, 'lr': 0.0003, 'warmup_pct': 0.005, 'decay_pct': 0.01, 'final_lr_frac': 0.01}, 'training': {'batch_size': 512, 'per_device_batch_size': -1, 'tokens': 1000000000, 'warmup_pct': 0.01, 'decay_pct': 0.1, 'validation': True, 'evaluate': True, 'analyze': True, 'validation_steps': 2048}, 'logging': {'report_interval': 32, 'checkpoint_interval': 1024, 'validation_interval': 512, 'remote': False}}
+    {'architecture': {'dtype': {'param': 'float32', 'activation': 'bfloat16'}, 'n_embd': 2048, 'n_layers': 32, 'bias': True, 'dropout': 0.0, 'n_head': 16, 'block_size': 512, 'pos_embed': {'type': 'rope', 'sinusoidal_base': 10000.0, 'rope_theta': 10000.0}, 'vocab_size': 100288, 'instrumentation': {'residual': False, 'components': False}, 'layer_norm_eps': 1e-05, 'intermediate_size': -1}, 'eval': {'length': -1}, 'tokenizer': {'backend': 'tiktoken', 'name': 'cl100k_base', 'huggingface': {'use_fast': True, 'use_remote_code': False}}, 'data': {'suffix': '', 'fineweb': {'snapshot': 'CC-MAIN-2022-21'}}, 'optimization': {'weight_decay': 0.1, 'beta1': 0.9, 'beta2': 0.95, 'lr': 0.0003, 'warmup_pct': 0.005, 'decay_pct': 0.01, 'final_lr_frac': 0.01}, 'training': {'batch_size': 512, 'per_device_batch_size': -1, 'tokens': 1000000000, 'warmup_pct': 0.01, 'decay_pct': 0.1, 'validation': True, 'evaluate': True, 'analyze': True, 'validation_steps': 2048}, 'logging': {'report_interval': 32, 'checkpoint_interval': 1024, 'validation_interval': 512, 'remote': False}}
     ```
     
 Woah woah woah that's too much to scroll. You maybe delighted to know that I too love configs but hate scrolling. So, `q.config` is actually an `OmegaConf`, which is a nice configuration system. We can use this fact to our advantage by seeing a YAML view of the configuration instead by asking `OmegaConf` for it.
@@ -160,7 +160,10 @@ with quick("/Users/houjun/theseus") as q:
         dropout: 0.0
         n_head: 16
         block_size: 512
-        rope: true
+        pos_embed:
+            type: rope
+            sinusoidal_base: 10000.0
+            rope_theta: 10000.0
         vocab_size: 100288
         instrumentation:
             residual: false
@@ -330,7 +333,8 @@ with quick("/Users/houjun/theseus") as q:
         activation_dtype = 'bfloat16'
         n_layers = 4
         n_embd = 128
-        rope = True
+        pos_embed = 'rope'
+        sinusoidal_base = 10000.0
         block_size = 512
         dropout = 0.0
         vocab_size = 100288

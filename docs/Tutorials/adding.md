@@ -106,8 +106,10 @@ from theseus.data.datasets import FineWeb
 class ScaledGPT(GPT):
     logit_scale: float = field("architecture/logit_scale", default=1.0)
 
-    def unembed(self, x: jax.Array):
-        return super().unembed(x) * self.logit_scale
+    def unembed(self, x: jax.Array, targets=None):
+        logits, _ = super().unembed(x)
+        logits = logits * self.logit_scale
+        return logits, self.loss(logits, targets) if targets is not None else None
 
 # make the trainer
 @job("scaledgpt/train/pretrain")

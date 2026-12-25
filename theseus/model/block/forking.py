@@ -4,7 +4,7 @@ Extends Block with cumulative score weighting and forking capability.
 """
 
 import math
-from typing import Tuple, Any, List, Type, Optional, Union
+from typing import Tuple, Any, List, Type, Optional, Union, cast
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +12,7 @@ import flax.linen as nn
 from jax import lax
 
 from theseus.model.block.block import Block
-from theseus.model.attention.forking import ForkingAttention
+from theseus.model.attention import Attention, ForkingAttention, RotaryForkingAttention
 from theseus.model.layers.layernorm import LayerNorm
 from theseus.model.layers.mlp import MLP
 from theseus.model.axes import Axes
@@ -29,21 +29,21 @@ class ThoughtBlock(Block):
     Extends Block by weighting attention and MLP outputs by cumulative scores.
     """
 
+    #### setup ####
+
     @classmethod
     def components(cls) -> List[Type[Any]]:
         return [LayerNorm, ForkingAttention, MLP]
 
-    def setup(self) -> None:
-        self.ln_1 = configure(LayerNorm)
-        self.attn = configure(ForkingAttention)
-        self.ln_2 = configure(LayerNorm)
-        self.mlp = configure(MLP)
+    def setup_attention(self) -> Attention:
+        """Weight attention by the scores of the surviving copies."""
+        return cast(Attention, configure(ForkingAttention))
+
+    #### forward ####
 
     def __call__(  # type: ignore[override]
         self,
         x: jax.Array,
-        *,
-        deterministic: bool = False,
         **kwargs: Any,
     ) -> Union[jax.Array, ForkingOutput]:
         """
@@ -51,7 +51,6 @@ class ThoughtBlock(Block):
 
         Args:
             x: Input tensor of shape (B, T, C).
-            deterministic: Disable dropout in attention and the MLP.
             **kwargs: Must include cumulative_scores, token_index for forking mode.
 
         Returns:
@@ -61,10 +60,11 @@ class ThoughtBlock(Block):
         cumulative_scores: Optional[jax.Array] = kwargs.get("cumulative_scores")
         token_index: Optional[jax.Array] = kwargs.get("token_index")
         padding_mask: Optional[jax.Array] = kwargs.get("padding_mask")
+        deterministic: bool = kwargs.get("deterministic", False)
 
         if cumulative_scores is None or token_index is None:
             # Fall back to standard Block behavior
-            return super().__call__(x, deterministic=deterministic, **kwargs)
+            return super().__call__(x, **kwargs)
 
         exponentiated_scores = jnp.exp(cumulative_scores)
 
@@ -79,10 +79,24 @@ class ThoughtBlock(Block):
         x = x + jnp.einsum("bl,blh->blh", exponentiated_scores, attn_out)
 
         # MLP with score weighting
-        mlp_out = self.mlp(self.ln_2(x), deterministic=deterministic)
+        mlp_out = self.mlp(self.ln_2(x), **kwargs)
         x = x + jnp.einsum("bl,blh->blh", exponentiated_scores, mlp_out)
 
         return x, cumulative_scores, token_index
+
+
+class RoPEThoughtBlock(ThoughtBlock):
+    """Thought block with rotary attention."""
+
+    #### setup ####
+
+    @classmethod
+    def components(cls) -> List[Type[Any]]:
+        return [*super().components(), RotaryForkingAttention]
+
+    def setup_attention(self) -> Attention:
+        """Apply rotary positions to the surviving copies."""
+        return cast(Attention, configure(RotaryForkingAttention))
 
 
 class ForkingBlock(ThoughtBlock):
@@ -96,6 +110,8 @@ class ForkingBlock(ThoughtBlock):
     max_block_size: int = field("architecture/max_block_size", default=1024)
     bias: bool = field("architecture/bias", default=True)
 
+    #### instrumentation ####
+
     def flops(self, seq: int, *, input_seq_len: Optional[int] = None) -> float:
         # Two fork/keep scores per input residual; transformer sees retained streams.
         budget = (
@@ -105,6 +121,8 @@ class ForkingBlock(ThoughtBlock):
         )
         retained = min(2 * seq, budget)
         return 12.0 * seq * self.n_embd + super().flops(retained)
+
+    #### setup ####
 
     def setup(self) -> None:
         super().setup()
@@ -122,6 +140,8 @@ class ForkingBlock(ThoughtBlock):
             param_dtype=jnp.float32,
             dtype=jnp.bfloat16,
         )
+
+    #### fork ####
 
     @staticmethod
     def clipped_logsigmoid(x: jax.Array, min_val: float = -20.0) -> jax.Array:
@@ -279,6 +299,8 @@ class ForkingBlock(ThoughtBlock):
             embedding, dtype=jnp.bfloat16
         )
 
+    #### forward ####
+
     def __call__(  # type: ignore[override]
         self,
         x: jax.Array,
@@ -320,3 +342,7 @@ class ForkingBlock(ThoughtBlock):
             x,
             **kwargs,
         )
+
+
+class RoPEForkingBlock(ForkingBlock, RoPEThoughtBlock):
+    """Add fork scoring to the rotary thought block."""

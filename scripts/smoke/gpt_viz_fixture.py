@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Train an instrumented tiny GPT and verify its visualization records.
 
-The model is the GPT used by ``PretrainGPT``, configured with two 128-wide
+The model is a GPT subclass with instrumented attention and two 128-wide
 layers. Synthetic token batches keep the smoke self-contained, while the real
 training, validation, checkpoint, ``sow()``, and asynchronous record paths run
 unchanged.
@@ -16,18 +16,18 @@ from pathlib import Path
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from flax.traverse_util import flatten_dict
 
-import theseus.model.models.base as gpt_module
 from theseus.base import ExecutionSpec, PyTree
 from theseus.config import configure
-from theseus.experiments.models.gpt import PretrainGPT
-from theseus.model.attention.rope import RopeAttention
+from theseus.model.attention import RopeAttention
+from theseus.model.attention.backend import BaseAttentionBackend
+from theseus.model.attention.backend.base import Inputs
+from theseus.model.attention.mask import Mask
+from theseus.model.attention.projector import Projections
 from theseus.model.block.block import Block
-from theseus.model.layers.layernorm import LayerNorm
-from theseus.model.layers.mlp import MLP
+from theseus.model.models.base import GPT
 from theseus.quick import quick
 from theseus.registry import job
 from theseus.store import RecordStore
@@ -37,28 +37,33 @@ from theseus.training.base import BaseTrainer, BaseTrainerConfig
 class InstrumentedAttention(RopeAttention):
     """RoPE attention that records its tensors through Flax ``sow()``."""
 
-    def attn(
+    def compute_attn(
         self,
-        q: jax.Array,
-        k: jax.Array,
-        v: jax.Array,
-        mask: jax.Array | None = None,
+        heads: Projections,
+        mask: Mask | jax.Array,
+        padding_mask: jax.Array | None,
+        offset: jax.Array | None,
         **kwargs: Any,
     ) -> jax.Array:
-        output = super().attn(q, k, v, mask, **kwargs)
+        """Record the RoPE heads and their masked attention probabilities."""
+        output = super().compute_attn(heads, mask, padding_mask, offset, **kwargs)
         if self.is_mutable_collection("plots"):
-            scores = jnp.einsum(
-                "bqhd,bkhd->bhqk",
-                q.astype(jnp.float32),
-                k.astype(jnp.float32),
-            ) / jnp.sqrt(q.shape[-1])
-            if mask is not None:
-                scores = jnp.where(mask, scores, -jnp.inf)
-
-            self.sow("plots", "queries", q)
-            self.sow("plots", "keys", k)
-            self.sow("plots", "values", v)
-            self.sow("plots", "attention_weights", jax.nn.softmax(scores, axis=-1))
+            inputs = Inputs.new(
+                heads.q,
+                heads.k,
+                heads.v,
+                mask=mask,
+                padding_mask=padding_mask,
+                offset=offset,
+            )
+            self.sow("plots", "queries", heads.q)
+            self.sow("plots", "keys", heads.k)
+            self.sow("plots", "values", heads.v)
+            self.sow(
+                "plots",
+                "attention_weights",
+                BaseAttentionBackend.attention_weights(inputs),
+            )
             self.sow("plots", "attention_output", output)
         return output
 
@@ -66,23 +71,32 @@ class InstrumentedAttention(RopeAttention):
 class InstrumentedBlock(Block):
     """Standard GPT block configured with instrumented attention."""
 
-    def setup(self) -> None:
-        self.ln_1 = configure(LayerNorm)
-        self.attn = configure(InstrumentedAttention)
-        self.ln_2 = configure(LayerNorm)
-        self.mlp = configure(MLP)
+    @classmethod
+    def components(cls) -> list[type[Any]]:
+        return [*super().components(), InstrumentedAttention]
+
+    def setup_attention(self) -> InstrumentedAttention:
+        """Collect attention tensors during validation."""
+        return configure(InstrumentedAttention)
 
 
-# GPT resolves Block from this module at setup time. Keep the instrumentation
-# local to this smoke-test process while exercising the exact PretrainGPT model.
-gpt_module.Block = InstrumentedBlock
+class InstrumentedGPT(GPT):
+    """Keep attention recording local to the fixture."""
+
+    @classmethod
+    def components(cls) -> list[type[Any]]:
+        return [*super().components(), InstrumentedBlock]
+
+    def setup_blocks(self) -> list[Block]:
+        """Record attention tensors in every layer."""
+        return [configure(InstrumentedBlock) for _ in range(self.n_layers)]
 
 
 @job("fixtures/gpt-viz-quick")
 class FixtureTrainer(BaseTrainer[BaseTrainerConfig, Any]):
     """Tiny real trainer backed by deterministic synthetic token batches."""
 
-    MODEL = PretrainGPT.MODEL
+    MODEL = InstrumentedGPT
     CONFIG = BaseTrainerConfig
     DATASET = []
     EVALUATION = []
@@ -170,9 +184,7 @@ def main() -> None:
             .artifact()
             .all()
         )
-        records = [
-            Path(store.get(node)["blob"]) / "validation.msgpack" for node in nodes
-        ]
+        records = [Path(row["blob"]) / "validation.msgpack" for row in rows]
 
         if len(nodes) != args.steps:
             raise RuntimeError(
@@ -191,7 +203,7 @@ def main() -> None:
         if not all(record.is_file() for record in records):
             raise RuntimeError("one or more validation records are missing")
 
-        payloads = rows[-1]["blob"]
+        payloads = rows[-1]["payload"]
         if not isinstance(payloads, list) or not payloads:
             raise RuntimeError("validation record did not decode")
         sample = payloads[0]

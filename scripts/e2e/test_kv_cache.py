@@ -94,37 +94,33 @@ def main() -> None:
     all_passed = True
 
     # --- GPT (base model) ---
-    # GPT uses configure(Block) internally, needs a config context
+    # GPT configures its block stack inside the model configuration context.
     from theseus.model.models.base import GPT
     from theseus.config import build, configuration
 
     gpt_kwargs = dict(
         n_layers=2,
         n_embd=64,
-        rope=True,
+        pos_embed="rope",
         block_size=32,
         dropout=0.0,
         vocab_size=128,
     )
 
-    # Build minimal config from GPT's component tree
-    cfg = build(*GPT.gather())
-    # Override the architecture values
     from omegaconf import OmegaConf
 
-    OmegaConf.set_struct(cfg, False)
-    OmegaConf.update(cfg, "architecture.n_layers", 2)
-    OmegaConf.update(cfg, "architecture.n_embd", 64)
-    OmegaConf.update(cfg, "architecture.n_head", 4)
-    OmegaConf.update(cfg, "architecture.rope", True)
-    OmegaConf.update(cfg, "architecture.block_size", 32)
-    OmegaConf.update(cfg, "architecture.dropout", 0.0)
-    OmegaConf.update(cfg, "architecture.vocab_size", 128)
-    OmegaConf.update(cfg, "architecture.bias", True)
-    OmegaConf.set_struct(cfg, True)
+    def model_config(cls, options):
+        cfg = build(*cls.gather())
+        for key, value in options.items():
+            if key == "pos_embed":
+                key = "pos_embed.type"
+            elif key in ("rope_theta", "partial_rotary_factor"):
+                key = f"pos_embed.{key}"
+            OmegaConf.update(cfg, f"architecture.{key}", value)
+        return configuration(cfg)
 
     print("\nGPT (with RoPE):")
-    with configuration(cfg):
+    with model_config(GPT, {**gpt_kwargs, "n_head": 4, "bias": True}):
         # GPT uses bfloat16 internally, so higher tolerance needed
         passed = test_kv_cache_parity(GPT, gpt_kwargs, "GPT+RoPE", atol=2e-3)
     all_passed &= passed
@@ -147,14 +143,8 @@ def main() -> None:
         bias=False,
         attention_bias=False,
     )
-    llama_cfg = build(*Llama.gather())
-    OmegaConf.set_struct(llama_cfg, False)
-    for k, v in llama_kwargs.items():
-        OmegaConf.update(llama_cfg, f"architecture.{k}", v)
-    OmegaConf.set_struct(llama_cfg, True)
-
     print("\nLlama:")
-    with configuration(llama_cfg):
+    with model_config(Llama, llama_kwargs):
         passed = test_kv_cache_parity(Llama, llama_kwargs, "Llama")
     all_passed &= passed
 
@@ -178,14 +168,8 @@ def main() -> None:
         max_window_layers=28,
         bias=False,
     )
-    qwen_cfg = build(*Qwen.gather())
-    OmegaConf.set_struct(qwen_cfg, False)
-    for k, v in qwen_kwargs.items():
-        OmegaConf.update(qwen_cfg, f"architecture.{k}", v)
-    OmegaConf.set_struct(qwen_cfg, True)
-
     print("\nQwen:")
-    with configuration(qwen_cfg):
+    with model_config(Qwen, qwen_kwargs):
         passed = test_kv_cache_parity(Qwen, qwen_kwargs, "Qwen")
     all_passed &= passed
 
@@ -209,14 +193,8 @@ def main() -> None:
         attention_bias=True,
         use_parallel_residual=True,
     )
-    neox_cfg = build(*GPTNeoX.gather())
-    OmegaConf.set_struct(neox_cfg, False)
-    for k, v in neox_kwargs.items():
-        OmegaConf.update(neox_cfg, f"architecture.{k}", v)
-    OmegaConf.set_struct(neox_cfg, True)
-
     print("\nGPTNeoX:")
-    with configuration(neox_cfg):
+    with model_config(GPTNeoX, neox_kwargs):
         passed = test_kv_cache_parity(GPTNeoX, neox_kwargs, "GPTNeoX")
     all_passed &= passed
 

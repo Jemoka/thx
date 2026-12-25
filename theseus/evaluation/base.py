@@ -43,6 +43,7 @@ from theseus.base import Axis, ExecutionSpec, Node
 
 from theseus.config import field, configure
 from theseus.inference.base import InferenceJob, M
+from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
 from theseus.data.tokenizer import Tokenizer, TokenizerConfig, get_tokenizer
 from theseus.data.datasets.dataset import ChatTemplate
@@ -446,7 +447,7 @@ class EncodingEvaluation(Evaluation):
             x_batch, mask_batch = batch
             with (
                 jax.sharding.use_abstract_mesh(inference.mesh.abstract_mesh),
-                nn.logical_axis_rules(inference.model.sharding._tp),
+                nn.logical_axis_rules(model_axis_rules(inference.model.sharding)),
             ):
                 logits, _, _ = inference.forward(
                     state,
@@ -676,7 +677,7 @@ class PerplexityEvaluation(Evaluation):
 
             with (
                 jax.sharding.use_abstract_mesh(inference.mesh.abstract_mesh),
-                nn.logical_axis_rules(inference.model.sharding._tp),
+                nn.logical_axis_rules(model_axis_rules(inference.model.sharding)),
             ):
                 logits, _, _ = inference.forward(
                     state,
@@ -983,7 +984,7 @@ class PerplexityComparisonEvaluation(Evaluation):
 
             with (
                 jax.sharding.use_abstract_mesh(inference.mesh.abstract_mesh),
-                nn.logical_axis_rules(inference.model.sharding._tp),
+                nn.logical_axis_rules(model_axis_rules(inference.model.sharding)),
             ):
                 logits, _, _ = inference.forward(
                     state,

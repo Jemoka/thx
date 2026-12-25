@@ -74,8 +74,10 @@ def main() -> None:
                 "vocab_size": cfg.vocab_size,
                 "dropout": 0.0,
                 "attn_dropout": float(cfg.attention_dropout),
-                "rope_theta": float(rope_theta),
-                "partial_rotary_factor": float(partial_rotary_factor),
+                "pos_embed": {
+                    "rope_theta": float(rope_theta),
+                    "partial_rotary_factor": float(partial_rotary_factor),
+                },
                 "rms_norm_eps": float(cfg.rms_norm_eps),
                 "bias": False,
                 "attention_bias": bool(cfg.attention_bias),

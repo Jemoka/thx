@@ -43,6 +43,7 @@ from theseus.job import BasicJob, CometLoggingJob, RestoreableJob
 from theseus.config import field, configure, configuration, current_config
 from theseus.data.datasets import DatasetComponent
 
+from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
 from theseus.model.debug import Debugger
 
@@ -219,7 +220,13 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         # Snapshot after hydration, from_pretrained patches its architecture in.
         self._debug_config = copy.deepcopy(current_config())
         self.data_seed = int(jax_random.key_data(self.key)[-1])
-        self.key, self.init_key, self.dropout_key = jax_random.split(self.key, num=3)
+        # For some reason GPU p2p calls can corrupt keys, replicate them
+        # explicitly for safety.
+        root_key = jax.device_put(
+            np.asarray(self.key),
+            NamedSharding(self.mesh, P()),  # type: ignore[no-untyped-call]
+        )
+        self.key, self.init_key, self.dropout_key = jax_random.split(root_key, num=3)
         # Populate both caches while configuration is active, before JAX tracing.
         self.optimizer
         logger.debug("TRAINER | Initializing Batch Config")
@@ -380,7 +387,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         # during forward/backward, we shard parameters logically into TP shards. OFC if TP is not
         # on, then this gathers into all ranks fully which is indeed what we want for
         # both FSDP and Zero.
-        parameter_fwdbwd_rules = plan._tp
+        parameter_fwdbwd_rules = model_axis_rules(plan)
 
         #### cached layouts ####
 

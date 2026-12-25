@@ -17,8 +17,8 @@ from theseus.analysis import plots
 from theseus.analysis.trace import AnalysisTrace
 from theseus.base import ExecutionSpec
 from theseus.config import build, configuration, configure, field
-from theseus.model.attention.base import SelfAttention
-from theseus.model.attention.grouped import GroupedSelfAttention
+from theseus.job import CometLoggingConfig
+from theseus.model.attention import SelfAttention, GroupedSelfAttention, Qwen35Attention
 from theseus.model.debug import Debugger
 from theseus.registry import ANALYSES, JOBS, analysis
 from theseus.training.base import BaseTrainer, BaseTrainerConfig
@@ -78,15 +78,20 @@ def test_analysis_registration_reuses_job_decorator(monkeypatch):
 
 @pytest.fixture
 def captured():
-    cfg = build(AttentionAnalysisConfig)
+    cfg = build(AttentionAnalysisConfig, CometLoggingConfig, *SelfAttention.gather())
+    cfg.logging.remote = False
     cfg.analysis.max_tokens = 3
-    model = SelfAttention(n_embd=8, n_head=2, activation_dtype="float32")
-    x = jax.random.normal(jax.random.key(1), (2, 5, 8))
-    variables = {"params": model.init(jax.random.key(0), x)["params"]}
-    return SimpleNamespace(
-        cfg=cfg, model=model, x=x, variables=variables,
-        trace=lambda: model.apply(variables, x),
-    )
+    cfg.architecture.n_embd = 8
+    cfg.architecture.n_head = 2
+    cfg.architecture.dtype.activation = "float32"
+    with configuration(cfg):
+        model = configure(SelfAttention)
+        x = jax.random.normal(jax.random.key(1), (2, 5, 8))
+        variables = model.init(jax.random.key(0), x, mutable=["params"])
+        yield SimpleNamespace(
+            cfg=cfg, model=model, x=x, variables=variables,
+            trace=lambda: model.apply(variables, x),
+        )
 
 
 def prepare_probe(probe, fixture):
@@ -104,7 +109,7 @@ def prepare_probe(probe, fixture):
 
 @pytest.mark.parametrize("kind", ["json", "figure", "none", "error"])
 @pytest.mark.parametrize("remote", [False, True])
-def test_run_persistence_and_capture_cleanup(captured, tmp_path, kind, remote):
+def test_run_persistence_and_capture_cleanup(captured, tmp_path, kind, remote, request):
     e = captured
 
     class Probe(AnalysisBase):
@@ -151,6 +156,8 @@ def test_run_persistence_and_capture_cleanup(captured, tmp_path, kind, remote):
             probe.run()
         assert not jax.config.jax_disable_jit
     probe.store.close()
+    probe.store.start()
+    request.addfinalizer(probe.store.close)
     artifacts = probe.store.query().node(probe.node).artifact().select()
     if kind in ("json", "figure"):
         filename = "probe.json" if kind == "json" else "probe.pdf"
@@ -232,15 +239,22 @@ def test_selection_fails_before_capture(captured, missing, chosen, error):
 
 @pytest.mark.parametrize("grouped, gated", [(False, False), (True, False), (True, True)])
 def test_attention_qk_matches_projection_and_preserves_sharding(grouped, gated):
-    cfg = build(AttentionAnalysisConfig)
+    model_type = GroupedSelfAttention if grouped else SelfAttention
+    if gated:
+        model_type = Qwen35Attention
+    cfg = build(AttentionAnalysisConfig, *model_type.gather())
     cfg.analysis.head = 3
     cfg.analysis.sample = 1
     cfg.analysis.max_tokens = 3
-    model_type = GroupedSelfAttention if grouped else SelfAttention
-    kwargs = {"n_kv_head": 2, "q_output_gate": gated} if grouped else {}
-    model = model_type(n_embd=16, n_head=4, activation_dtype="float32", **kwargs)
+    cfg.architecture.n_embd = 16
+    cfg.architecture.n_head = 4
+    cfg.architecture.dtype.activation = "float32"
+    if grouped:
+        cfg.architecture.n_kv_head = 2
     x = jax.random.normal(jax.random.key(1), (jax.device_count() * 2, 5, 16))
-    variables = {"params": model.init(jax.random.key(0), x)["params"]}
+    with configuration(cfg):
+        model = configure(model_type)
+        variables = model.init(jax.random.key(0), x, mutable=["params"])
     mesh = Mesh(np.array(jax.devices()), ("batch",))
     x = jax.device_put(x, NamedSharding(mesh, P("batch")))
     variables = jax.device_put(variables, NamedSharding(mesh, P()))
@@ -252,10 +266,8 @@ def test_attention_qk_matches_projection_and_preserves_sharding(grouped, gated):
         figure = job.plot(np.asarray(job.analyze(layer, inputs)))
         assert inputs.x is x
         assert inputs.x.sharding == x.sharding
-        method = model._project_with_gate if gated else model.project
-        projected = model.apply(variables, x, method=method)
-        q, k, v = projected[:3]
-        q, k, _ = model.apply(variables, q, k, v, method=model.preprocess_qkv)
+        projected = layer.projector.input(x, jnp.arange(x.shape[1]))
+        q, k = projected.q, projected.k
         scores = np.asarray(q[1, :3, 3]) @ np.asarray(k[1, :, 1 if grouped else 3]).T / 2
         mask = np.arange(5)[None, :] <= np.arange(3)[:, None]
         expected = softmax(np.where(mask, scores, -np.inf), axis=-1)[:, :3]
@@ -344,16 +356,19 @@ def test_explicit_config_composition():
 @pytest.mark.parametrize("empty", [False, True])
 def test_attention_masks_and_normalizes_before_cropping(empty):
     class FullAttention(SelfAttention):
-        def build_mask(self, t, padding_mask, **kwargs):
-            return jnp.ones((1, 1, t, t), dtype=bool) & (not empty)
+        def build_mask(self, q, k, **kwargs):
+            return jnp.full((1, 1, q.shape[1], k.shape[1]), not empty)
 
-    cfg = build(AttentionAnalysisConfig)
+    cfg = build(AttentionAnalysisConfig, *FullAttention.gather())
     cfg.analysis.max_tokens = 2
-    model = FullAttention(n_embd=4, n_head=1, activation_dtype="float32")
+    cfg.architecture.n_embd = 4
+    cfg.architecture.n_head = 1
+    cfg.architecture.dtype.activation = "float32"
     x = jnp.zeros((1, 4, 4))
-    variables = {"params": model.init(jax.random.key(0), x)["params"]}
     job = object.__new__(AttentionJob)
     with configuration(cfg):
+        model = configure(FullAttention)
+        variables = model.init(jax.random.key(0), x, mutable=["params"])
         job.args = configure(AttentionJob.CONFIG)
     with Debugger(lambda: model.apply(variables, x), cfg, "") as (layer, inputs):
         figure = job.plot(np.asarray(job.analyze(layer, inputs)))
@@ -372,12 +387,13 @@ def test_attention_job_runs_on_initialized_or_checkpointed_gpt(tmp_path, monkeyp
         DATASET = []
 
     cfg = build(*GPTAttention.config())
+    cfg.logging.remote = False
     cfg.architecture.n_layers = 1
     cfg.architecture.n_embd = 8
     cfg.architecture.n_head = 2
     cfg.architecture.vocab_size = 16
     cfg.architecture.block_size = 4
-    cfg.architecture.rope = False
+    cfg.architecture.pos_embed.type = "learned"
     cfg.architecture.dtype.activation = "float32"
     cfg.training.batch_size = jax.device_count()
     cfg.training.per_device_batch_size = 1
@@ -531,7 +547,7 @@ def test_selection_shape_and_validation(captured, tmp_path, selection):
                 assert len(layers) == len(inputs) == len(selection)
                 assert all(isinstance(item.x, jax.core.Tracer) for item in inputs)
                 for layer, item in zip(layers, inputs):
-                    layer.project(item.x)
+                    layer.projector.input(item.x, jnp.arange(item.x.shape[1]))
             else:
                 assert isinstance(layers, SelfAttention)
                 assert isinstance(inputs.x, jax.core.Tracer)
@@ -563,14 +579,14 @@ def test_compiled_analysis_refreshes_parameters_and_inputs(captured):
     def analyze(layer, inputs):
         assert "trace_batch" not in inputs
         assert isinstance(inputs.x, jax.core.Tracer)
-        return layer.project(inputs.x)[0]
+        return layer.projector.input(inputs.x, jnp.arange(inputs.x.shape[1])).q
     measured = Mock(side_effect=analyze)
     compiled = AnalysisTrace(lambda params, x, key: e.model.apply(params, x), SelfAttention, lambda paths: "", measured)
     for offset in (0., .5, 1.):
         params = jax.tree.map(lambda value: value + offset, e.variables)
         x = e.x + offset
         actual = compiled(params, x, jax.random.key(0))
-        expected = e.model.apply(params, x, method=e.model.project)[0]
+        expected = e.model.bind(params).projector.input(x, jnp.arange(x.shape[1])).q
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
     assert measured.call_count == 1
     assert compiled.compute._cache_size() == 1

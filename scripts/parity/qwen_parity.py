@@ -72,7 +72,10 @@ def main() -> None:
                 "vocab_size": cfg.vocab_size,
                 "dropout": 0.0,
                 "attn_dropout": float(cfg.attention_dropout),
-                "rope_theta": float(rope_theta),
+                "pos_embed": {
+                    "rope_theta": float(rope_theta),
+                    "partial_rotary_factor": 1.0,
+                },
                 "rms_norm_eps": float(cfg.rms_norm_eps),
                 "use_sliding_window": bool(cfg.use_sliding_window),
                 "sliding_window": int(cfg.sliding_window)
@@ -81,7 +84,6 @@ def main() -> None:
                 "max_window_layers": int(cfg.max_window_layers),
                 "bias": False,
                 "attention_bias": True,
-                "partial_rotary_factor": 1.0,
                 "dtype": {"param": "float32", "activation": "float32"},
             }
         )

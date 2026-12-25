@@ -9,10 +9,16 @@ import jax
 import jax.numpy as jnp
 import flax.linen as nn
 
-from typing import Optional, Tuple, List, Any, Type, ClassVar
+from typing import Optional, Tuple, List, Any, Type
 
 from theseus.model.models.base import GPT
-from theseus.model.block.forking import ThoughtBlock, ForkingBlock
+from theseus.model.unembed import unembed
+from theseus.model.block.forking import (
+    ThoughtBlock,
+    ForkingBlock,
+    RoPEThoughtBlock,
+    RoPEForkingBlock,
+)
 from theseus.model.layers import LayerNorm
 from theseus.model.axes import Axes
 
@@ -26,13 +32,13 @@ class Thoughtbubbles(GPT):
     Extends GPT with the ability to fork tokens during processing.
     """
 
-    FORK_BLOCK: ClassVar[type[ForkingBlock]] = ForkingBlock
-
     max_block_size: int = field("architecture/max_block_size", default=1024)
     fork: List[int] = field(
         "architecture/fork",
         default_factory=lambda: [3, 6, 9],
     )
+
+    #### sharding ####
 
     @property
     def sharding(self) -> ShardingPlan:
@@ -42,9 +48,19 @@ class Thoughtbubbles(GPT):
             zero=base_sharding.zero,
         )
 
+    #### components ####
+
     @classmethod
     def components(cls) -> List[Type[Any]]:
-        return [ThoughtBlock, cls.FORK_BLOCK, LayerNorm]
+        return [
+            ThoughtBlock,
+            RoPEThoughtBlock,
+            ForkingBlock,
+            RoPEForkingBlock,
+            LayerNorm,
+        ]
+
+    #### instrumentation ####
 
     def flops(self, seq: int) -> float:
         # Sections 2.3 and 2.5 of Thoughtbubbles: fork up to the budget,
@@ -61,11 +77,13 @@ class Thoughtbubbles(GPT):
                 total += block.flops(length)
         return total
 
+    #### setup ####
+
     def setup(self) -> None:
         assert self.vocab_size is not None
         assert self.block_size is not None
 
-        # Token embedding table
+        # Keep the token table in float32 even with lower-precision parameters.
         self.wte: jax.Array = self.param(
             "wte",
             nn.with_logical_partitioning(
@@ -80,14 +98,24 @@ class Thoughtbubbles(GPT):
 
         self.drop = nn.Dropout(rate=self.dropout)
 
-        # Create blocks: ForkingBlock for layers in fork list, ThoughtBlock otherwise
-        fork_set = set(self.fork)
-        self.blocks = [
-            configure(self.FORK_BLOCK) if i in fork_set else configure(ThoughtBlock)
+        self.blocks = self.setup_blocks()
+        self.setup_final_norm()
+
+    def setup_blocks(self) -> list[ThoughtBlock]:
+        """Use learned fork scores at the configured layers."""
+        fork = RoPEForkingBlock if self.pos_embed == "rope" else ForkingBlock
+        return self.setup_forking_blocks(fork)
+
+    def setup_forking_blocks(self, fork: type[ForkingBlock]) -> list[ThoughtBlock]:
+        """Interleave the selected fork operation with score-weighted blocks."""
+        thought = RoPEThoughtBlock if self.pos_embed == "rope" else ThoughtBlock
+        fork_layers = set(self.fork)
+        return [
+            configure(fork if i in fork_layers else thought)
             for i in range(self.n_layers)
         ]
 
-        self.ln_f = configure(LayerNorm)
+    #### embed ####
 
     def embed(
         self,
@@ -105,7 +133,7 @@ class Thoughtbubbles(GPT):
 
         # Add absolute input positions once, before any fork copies content.
         x = jnp.take(self.wte, idx, axis=0).astype(jnp.bfloat16)
-        x = self.embed_positions(x, padding_mask)
+        x = self.positions(x, padding_mask=padding_mask, **kwargs)
         x = self.drop(x, deterministic=deterministic)
 
         # Initialize forking state
@@ -113,6 +141,8 @@ class Thoughtbubbles(GPT):
         token_index = jnp.tile(jnp.arange(t), (b, 1))
 
         return x, cumulative_scores, token_index
+
+    #### decode ####
 
     def decode(
         self,
@@ -143,6 +173,8 @@ class Thoughtbubbles(GPT):
 
         return x, cumulative_scores, token_index
 
+    #### unembed ####
+
     def residual_average(
         self,
         input_size: int,
@@ -162,12 +194,14 @@ class Thoughtbubbles(GPT):
 
         return summed_residuals.at[b, token_index].add(scaled_residuals)
 
-    def unembed(self, x: jax.Array) -> jax.Array:
+    def unembed(
+        self, x: jax.Array, targets: jax.Array | None = None
+    ) -> tuple[jax.Array, jax.Array | None]:
         """
         Standard unembed - used when no forking state provided.
         """
         x = self.ln_f(x)
-        return jnp.einsum("bth,vh->btv", x, self.wte.astype(jnp.bfloat16))
+        return unembed(x, self.wte.astype(jnp.bfloat16), targets)
 
     def unembed_forked(
         self,
@@ -175,21 +209,22 @@ class Thoughtbubbles(GPT):
         cumulative_scores: jax.Array,
         token_index: jax.Array,
         input_seq_len: int,
-    ) -> jax.Array:
+        targets: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array | None]:
         """
-        Compute output logits for forked tokens using residual averaging.
+        Compute logits and optional loss after averaging forked residuals.
         """
         if x.shape[1] == input_seq_len:
             # No forking occurred, standard path
-            return self.unembed(x)
+            return self.unembed(x, targets)
 
         # Handle forked tokens with residual averaging
         averaged = self.residual_average(
             input_seq_len, x, cumulative_scores, token_index
         )
-        return jnp.einsum(
-            "blh,vh->blv", self.ln_f(averaged), self.wte.astype(jnp.bfloat16)
-        )
+        return self.unembed(averaged, targets)
+
+    #### forward ####
 
     def __call__(
         self,
@@ -235,13 +270,4 @@ class Thoughtbubbles(GPT):
             **kwargs,
         )
 
-        # Compute logits
-        logits = self.unembed_forked(x, cumulative_scores, token_index, t)
-
-        # Compute loss if targets provided
-        if targets is not None:
-            loss_val = self.loss(logits, targets)
-        else:
-            loss_val = None
-
-        return logits, loss_val
+        return self.unembed_forked(x, cumulative_scores, token_index, t, targets)

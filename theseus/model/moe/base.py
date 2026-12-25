@@ -206,7 +206,9 @@ class MoE(Module):
         )
         return combined.at[sorted_token_idx].add(weighted_outputs)
 
-    def __call__(self, x: jax.Array, deterministic: bool = False) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, deterministic: bool = False, **kwargs: Any
+    ) -> jax.Array:
         """Apply top-k expert routing to ``x`` of shape ``[B, T, H]``."""
 
         batch_size, seq_len, hidden_size = x.shape

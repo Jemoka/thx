@@ -34,7 +34,13 @@ import numpy as np
 import seaborn as sns
 
 from theseus.config import field
-from theseus.model.attention.base import SelfAttention
+from theseus.model.attention import (
+    GroupedSelfAttention,
+    SelfAttention,
+)
+from theseus.model.attention.backend import BaseAttentionBackend
+from theseus.model.attention.backend.base import Inputs, QueryHeads
+from theseus.model.attention.modifier import FetchWith
 from theseus.model.debug import DebugInputs
 from theseus.training.base import BaseTrainerConfig, M
 
@@ -56,7 +62,7 @@ C = TypeVar("C", bound=AttentionAnalysisConfig)
 class AttentionHeatmapAnalysis(AnalysisBase[C, M], Generic[C, M]):
     """Unregistered analysis template; put it before your trainer in the bases."""
 
-    TARGET = SelfAttention
+    TARGET = (SelfAttention, GroupedSelfAttention)
     NAME = "attention"
     CONFIG: type[Any] = AttentionAnalysisConfig
 
@@ -72,51 +78,102 @@ class AttentionHeatmapAnalysis(AnalysisBase[C, M], Generic[C, M]):
         inputs: DebugInputs | list[DebugInputs],
     ) -> jax.Array:
         assert not isinstance(layer, list) and isinstance(inputs, DebugInputs)
-        x = inputs.x
-        if (
-            not 0 <= self.args.sample < x.shape[0]
-            or not 0 <= self.args.head < layer.n_head
-        ):
-            raise ValueError("analysis/sample or analysis/head is out of range")
         if self.args.max_tokens <= 0:
             raise ValueError("analysis/max_tokens must be positive")
+        weights = self.attention_weights(
+            layer,
+            inputs,
+            sample=self.args.sample,
+            head=self.args.head,
+            max_queries=self.args.max_tokens,
+        )
+        return weights[0, : self.args.max_tokens, : self.args.max_tokens]
+
+    @staticmethod
+    def attention_weights(
+        layer: nn.Module,
+        inputs: DebugInputs,
+        *,
+        sample: int = 0,
+        head: int | None = None,
+        max_queries: int | None = None,
+    ) -> jax.Array:
+        """Inspect one example using the layer's projections and mask.
+
+        Args:
+            layer: Bound dot-product attention layer.
+            inputs: Captured arguments from a full sequence.
+            sample: Zero-based batch index.
+            head: Query head to inspect. None selects all heads.
+            max_queries: Optional row limit. Keep every key for softmax.
+
+        Returns:
+            Probabilities shaped [selected heads, queries, keys].
+
+        Raises:
+            ValueError: An index is out of range or the layer uses a KV cache.
+        """
+        if not 0 <= sample < inputs.x.shape[0] or (
+            head is not None and not 0 <= head < layer.projector.n_head
+        ):
+            raise ValueError("analysis/sample or analysis/head is out of range")
         if layer.has_variable("cache", "cache_index"):
             raise ValueError(
                 "QK analysis requires a full-sequence trace without KV cache"
             )
 
-        if getattr(layer, "q_output_gate", False):
-            q, k, v, _ = layer._project_with_gate(x)
-        else:
-            q, k, v = layer.project(x)
-        kwargs = dict(inputs.get("kwargs", {}))
-        if "positions" not in kwargs:
-            kwargs["positions"] = layer._positions_from_padding(
-                x.shape[1], inputs.get("padding_mask")
+        options = dict(inputs.get("kwargs", {}))
+        padding = inputs.get("padding_mask")
+        positions = inputs.get("positions")
+        if "token_index" in inputs:
+            positions, padding = layer.fork_positions_and_padding(
+                inputs.token_index, padding, inputs.cumulative_scores
             )
-        q, k, v = layer.preprocess_qkv(q, k, v, **kwargs)
-        # Consecutive groups of query heads share a KV head in GQA.
-        kv_head = self.args.head // (q.shape[2] // k.shape[2])
-        query = q[self.args.sample, : self.args.max_tokens, self.args.head].astype(
-            jnp.float32
+            options["cumulative_scores"] = inputs.cumulative_scores
+        if padding is not None:
+            padding = padding.astype(jnp.bool_)
+        if "query_input" in inputs:
+            options["query_input"] = inputs.query_input
+        heads, padding, _, _ = layer.compute_inputs(
+            inputs.x, padding, positions=positions, cache_max_len=None, **options
         )
-        key = k[self.args.sample, :, kv_head].astype(jnp.float32)
-        scores = query @ key.T / jnp.sqrt(query.shape[-1])
-        mask = layer.build_mask(x.shape[1], inputs.get("padding_mask"), **kwargs)
+        heads = layer.core.preprocess_qkv(heads, **options)
+        mask = inputs.get("attention_mask")
         if mask is None:
-            mask = (
-                jnp.arange(key.shape[0])[None, :] <= jnp.arange(query.shape[0])[:, None]
-            )
-        else:
+            mask = layer.build_mask(heads.q, heads.k, **options)
+
+        batch = slice(sample, sample + 1)
+        query_heads = key_heads = slice(None)
+        if head is not None:
+            # Consecutive query heads share a key/value head in GQA.
+            kv_head = head // (heads.q.shape[2] // heads.k.shape[2])
+            query_heads = slice(head, head + 1)
+            key_heads = slice(kv_head, kv_head + 1)
+        rows = slice(max_queries)
+        if isinstance(mask, jax.Array):
             mask = mask[
-                self.args.sample if mask.shape[0] > 1 else 0,
-                self.args.head if mask.shape[1] > 1 else 0,
-                : query.shape[0],
-                :,
+                batch if mask.shape[0] > 1 else slice(None),
+                query_heads if mask.shape[1] > 1 else slice(None),
+                rows,
             ]
-        weights = jax.nn.softmax(jnp.where(mask, scores, -jnp.inf), axis=-1)
-        weights = jnp.where(mask, weights, 0)[:, : self.args.max_tokens]
-        return weights
+        modifier = getattr(layer, "modifier", None)
+        data = jax.tree.map(lambda x: x[batch], inputs.get("modifications"))
+        if modifier is not None and modifier.FETCH_WITH is FetchWith.QUERY:
+            data = jax.tree.map(lambda x: x[:, rows], data)
+        selected = Inputs.new(
+            heads.q[batch, rows, query_heads],
+            heads.k[batch, :, key_heads],
+            heads.v[batch, :, key_heads],
+            mask=mask,
+            padding_mask=padding[batch] if padding is not None else None,
+            modifier=modifier,
+            modifications=data,
+        )
+        if head is not None:
+            selected = selected._replace(
+                query_heads=QueryHeads(heads.q.shape[2], jnp.asarray(head))
+            )
+        return BaseAttentionBackend.attention_weights(selected)[0]
 
     def plot(self, results: np.ndarray) -> Figure:
         return self.heatmap(

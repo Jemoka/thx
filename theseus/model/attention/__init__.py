@@ -1,14 +1,25 @@
-from .base import SelfAttention
-from .rope import RopeAttention
-from .forking import ForkingAttention
-from .grouped import GroupedSelfAttention
-from .gated_delta import GatedDeltaNet
+"""Composable attention with hardware-aware dispatch."""
 
+from .dwim import dwim
+from .base import Attention
+from .layer import (
+    ForkingAttention,
+    GatedDeltaNet,
+    RotaryForkingAttention,
+    SelfAttention,
+    RopeAttention,
+    GroupedSelfAttention,
+    Qwen35Attention,
+)
 
 __all__ = [
+    "dwim",
+    "Attention",
+    "GatedDeltaNet",
     "SelfAttention",
     "RopeAttention",
-    "ForkingAttention",
     "GroupedSelfAttention",
-    "GatedDeltaNet",
+    "Qwen35Attention",
+    "ForkingAttention",
+    "RotaryForkingAttention",
 ]

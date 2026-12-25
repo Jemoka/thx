@@ -68,7 +68,9 @@ class MLP(Module):
         )
 
     @nn.compact
-    def __call__(self, x: jax.Array, deterministic: bool = False) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, deterministic: bool = False, **kwargs: Any
+    ) -> jax.Array:
         x = self.c_fc(x)
         x = jax.nn.gelu(x)
         x = self.c_proj(x)
@@ -110,7 +112,9 @@ class QwenMLP(MLP):
         )
 
     @nn.compact
-    def __call__(self, x: jax.Array, deterministic: bool = False) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, deterministic: bool = False, **kwargs: Any
+    ) -> jax.Array:
         g = self.gate(x)
         u = self.up(x)
         h = jax.nn.silu(g) * u
@@ -142,7 +146,9 @@ class NeoXMLP(MLP):
         )
 
     @nn.compact
-    def __call__(self, x: jax.Array, deterministic: bool = False) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, deterministic: bool = False, **kwargs: Any
+    ) -> jax.Array:
         x = self.dense_h_to_4h(x)
         # Manual erf-based GELU: avoids XLA pattern-matching jax.nn.gelu
         # into a less precise fused kernel, giving ~100x better parity with PyTorch

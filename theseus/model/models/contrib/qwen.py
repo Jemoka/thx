@@ -11,6 +11,7 @@ from theseus.config import field, configure, patch
 from omegaconf import OmegaConf
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.unembed import unembed
 from theseus.model.block.qwen import QwenDecoderBlock
 from theseus.model.layers import RMSNorm
 
@@ -29,7 +30,7 @@ class Qwen(Module):
     n_head: int = field("architecture/n_head", default=32)
     n_kv_head: int = field("architecture/n_kv_head", default=-1)
     intermediate_size: int = field("architecture/intermediate_size", default=22016)
-    rope_theta: float = field("architecture/rope_theta", default=1e6)
+    rope_theta: float = field("architecture/pos_embed/rope_theta", default=1e6)
     rms_norm_eps: float = field("architecture/rms_norm_eps", default=1e-6)
     block_size: int = field("architecture/block_size", default=32768)
     vocab_size: int = field("architecture/vocab_size", default=151936)
@@ -119,39 +120,19 @@ class Qwen(Module):
         x = self.drop(x, deterministic=deterministic)
         return x
 
-    def decode(
-        self,
-        x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        deterministic: bool = False,
-        cache_max_len: Optional[int] = None,
-    ) -> jax.Array:
-        b, t, _ = x.shape
-        if padding_mask is None:
-            positions = jnp.arange(t)
-        else:
-            positions = jnp.maximum(jnp.cumsum(padding_mask, axis=-1) - 1, 0)
+    def decode(self, x: jax.Array, **kwargs: Any) -> jax.Array:
         for i, block in enumerate(self.blocks):
-            sliding = self.layer_types[i] == "sliding"
-            mask = None
-            if padding_mask is not None:
-                mask = padding_mask
-            x = block(
-                x,
-                padding_mask=mask,
-                deterministic=deterministic,
-                sliding=sliding,
-                positions=positions,
-                cache_max_len=cache_max_len,
-            )
+            kwargs["sliding"] = self.layer_types[i] == "sliding"
+            x = block(x, **kwargs)
         return x
 
-    def unembed(self, x: jax.Array) -> Any:
+    def unembed(
+        self, x: jax.Array, targets: jax.Array | None = None
+    ) -> tuple[jax.Array, jax.Array | None]:
         x = self.ln_f(x)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
-        logits = jnp.einsum("bth,vh->btv", x, head)
-        return logits
+        return unembed(x, head, targets)
 
     def loss(self, logits: jax.Array, targets: jax.Array) -> jax.Array:
         logits_f32 = logits.astype(jnp.float32)
@@ -172,7 +153,7 @@ class Qwen(Module):
         targets: Optional[jax.Array] = None,
         padding_mask: Optional[jax.Array] = None,
         deterministic: bool = False,
-        cache_max_len: Optional[int] = None,
+        **kwargs: Any,
     ) -> Tuple[Any, Optional[Any]]:
         b, t = idx.shape
         assert t <= self.block_size, (
@@ -181,14 +162,9 @@ class Qwen(Module):
 
         x = self.embed(idx, deterministic)
         x = self.decode(
-            x,
-            padding_mask=padding_mask,
-            deterministic=deterministic,
-            cache_max_len=cache_max_len,
+            x, padding_mask=padding_mask, deterministic=deterministic, **kwargs
         )
-        logits = self.unembed(x)
-        loss_val = self.loss(logits, targets) if targets is not None else None
-        return logits, loss_val
+        return self.unembed(x, targets)
 
     @classmethod
     def from_pretrained(
@@ -237,7 +213,10 @@ class Qwen(Module):
                     "vocab_size": cfg.vocab_size,
                     "dropout": 0.0,
                     "attn_dropout": float(cfg.attention_dropout),
-                    "rope_theta": float(rope_theta),
+                    "pos_embed": {
+                        "rope_theta": float(rope_theta),
+                        "partial_rotary_factor": 1.0,
+                    },
                     "rms_norm_eps": float(cfg.rms_norm_eps),
                     "use_sliding_window": bool(cfg.use_sliding_window),
                     "sliding_window": int(cfg.sliding_window)
@@ -247,7 +226,6 @@ class Qwen(Module):
                     "bias": False,
                     "tie_word_embeddings": bool(cfg.tie_word_embeddings),
                     "attention_bias": True,
-                    "partial_rotary_factor": 1.0,
                     "dtype": {"param": param_dtype, "activation": activation_dtype},
                 }
             )

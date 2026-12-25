@@ -60,7 +60,7 @@ JSONValue: TypeAlias = (
 class AnalysisBase(BaseTrainer[C, M], Generic[C, M]):
     """Trainer-backed analysis; subclasses implement selection and computation."""
 
-    TARGET: type[Module]
+    TARGET: type[Module] | tuple[type[Module], ...]
     NAME: str = "analysis"
     _trainer: BaseTrainer[Any, M] | None = None
     _state: train_state.TrainState

@@ -12,29 +12,38 @@ The base computation is:
 
 ```python
 x_attn = x + self.attn(self.ln_1(x), **kwargs)
-x_out = x_attn + self.mlp(self.ln_2(x_attn))
+x_out = x_attn + self.mlp(self.ln_2(x_attn), **kwargs)
 ```
 
 | Override | Use it for |
 |---|---|
-| [`setup()`](#replace-a-child) | Construct `ln_1`, `attn`, `ln_2`, and `mlp` with `configure()` |
-| [`components()`](#replace-a-child) | Declare the configurable classes you actually construct |
+| [`setup_attention()`](attention/layer.md#install-the-layer) | Return the layer that `setup()` assigns to `self.attn` |
+| [`setup_mlp()`](#replace-a-child) | Return the feed-forward layer that `setup()` assigns to `self.mlp` |
+| [`setup()`](#replace-a-child) | Assemble the normalizers, attention and MLP |
+| [`components()`](#replace-a-child) | Declare the configurable classes that `gather()` should visit |
 | [`__call__(x, **kwargs)`](#change-residual-computation) | Change residual ordering or sublayer computation |
 | [`flops(seq)`](#update-the-flop-estimate) | Account for added or replaced computation |
 
-The default `setup()` chooses `RopeAttention` when `architecture/rope` is true,
-otherwise `SelfAttention`. It uses `LayerNorm` and `MLP` for the other children.
-When replacing attention, pass through `padding_mask` and `deterministic`.
-`MLP` accepts `deterministic`, but not arbitrary attention arguments.
+`Block.setup_attention()` returns `SelfAttention`. Its subclass `RoPEBlock`
+overrides this method to return `RopeAttention`. Both share the same
+`setup()` and the same `attn` checkpoint path.
+GPT chooses between the two in `setup_blocks()` using `architecture/pos_embed/type`.
+Pass the same keywords to attention and the MLP.
+Built-in MLPs ignore unused keywords.
 
-Install your block in a [GPT subclass](gpt.md): update its `setup()` to construct
+Install your block in a [GPT subclass](gpt.md): update its `setup_blocks()` to construct
 that block and its `components()` to declare it. Declaring a new block class
 alone does not change the model.
 
 ## Replace a child
 
-Keep the inherited setup, then replace the feed-forward layer. The example uses
-a named replacement to avoid Flax child-name collisions.
+To [replace attention](attention/layer.md#install-the-layer), add the new layer
+to `components()` and return it from `setup_attention()`. Keeping the inherited
+entries lets `gather()` discover their settings too. Only the returned attention
+layer gets instantiated.
+
+To change only the MLP, return it from `setup_mlp()`. The inherited `setup()`
+keeps both normalizers and the block's choice of attention.
 
 ```python
 from theseus.config import configure
@@ -49,15 +58,11 @@ class CustomMLPBlock(Block):
     def components(cls):
         return [*super().components(), UnscaledMLP]
 
-    def setup(self):
-        super().setup()
-        self.mlp = configure(UnscaledMLP, name="custom_mlp")
+    def setup_mlp(self):
+        return configure(UnscaledMLP)
 ```
 
-**Add the replacement to `components()`** for configuration discovery. Keep the
-parent's entries because `super().setup()` still uses them. The new name changes
-its checkpoint parameter path. Use this same pattern for a custom attention class,
-then [install the block in GPT](gpt.md#replace-the-block).
+[Install the block in GPT](gpt.md#replace-the-block) through `setup_blocks()`.
 
 ## Change residual computation
 
@@ -80,7 +85,7 @@ class TwiceAttentionBlock(Block):
     def __call__(self, x, **kwargs):
         x = x + self.attn(self.ln_1(x), **kwargs)
         x = x + self.attn(self.ln_1(x), **kwargs)
-        return x + self.mlp(self.ln_2(x), deterministic=kwargs.get("deterministic", False))
+        return x + self.mlp(self.ln_2(x), **kwargs)
 
     def flops(self, seq):
         return 2 * self.attn.flops(seq) + self.mlp.flops(seq)

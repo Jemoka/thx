@@ -34,7 +34,7 @@ The base uses a private MLP variant with an unsharded intermediate axis because
 the leading expert axis is already sharded. Preserve compatible logical axes
 when replacing experts. Capacity limits still apply when changing routing.
 
-Construct your MoE in a custom block's `setup()` and declare it in `components()`.
+Return your MoE from [`Block.setup_mlp()`](block.md#replace-a-child) and declare it in `components()`.
 The containing block must call it with the arguments its forward method accepts.
 
 ## Change routing

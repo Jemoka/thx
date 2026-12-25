@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Type, cast
 import jax
 import jax.numpy as jnp
 
-from theseus.model.attention import SelfAttention, RopeAttention
+from theseus.model.attention import Attention, SelfAttention, RopeAttention
 from theseus.model.layers.layernorm import LayerNorm
 from theseus.model.layers.mlp import MLP
 from theseus.model.module import Module
@@ -17,35 +17,42 @@ from theseus.config import configure, field
 
 
 class Block(Module):
-    rope: bool = field("architecture/rope", default=True)
+    """Pre-norm transformer block with standard self-attention."""
+
     instrument_components: bool = field(
         "architecture/instrumentation/components", default=False
     )
 
+    #### setup ####
+
     @classmethod
     def components(cls) -> List[Type[Any]]:
-        return [LayerNorm, SelfAttention, RopeAttention, MLP]
-
-    def flops(self, seq: int) -> float:
-        return float(self.attn.flops(seq) + self.mlp.flops(seq))
+        return [LayerNorm, SelfAttention, MLP]
 
     def setup(self) -> None:
         self.ln_1 = configure(LayerNorm)
-        if self.rope:
-            self.attn = configure(RopeAttention)
-        else:
-            self.attn = configure(SelfAttention)
+        self.attn = self.setup_attention()
         self.ln_2 = configure(LayerNorm)
-        self.mlp = configure(MLP)
+        self.mlp = self.setup_mlp()
 
-    def __call__(
-        self, x: jax.Array, *, deterministic: bool = False, **kwargs: Any
-    ) -> jax.Array:
-        x_attn = x + self.attn(self.ln_1(x), deterministic=deterministic, **kwargs)
-        x_out = x_attn + self.mlp(self.ln_2(x_attn), deterministic=deterministic)
+    def setup_attention(self) -> Attention:
+        """Return the attention layer that setup registers under attn."""
+        return cast(Attention, configure(SelfAttention))
+
+    def setup_mlp(self) -> Module:
+        """Return the feed-forward layer that setup registers under mlp."""
+        return cast(Module, configure(MLP))
+
+    #### forward ####
+
+    def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
+        x_attn = x + self.attn(self.ln_1(x), **kwargs)
+        x_out = x_attn + self.mlp(self.ln_2(x_attn), **kwargs)
         if self.instrument_components:
             self.measure(x, x_attn, x_out, kwargs)
         return cast(jax.Array, x_out)
+
+    #### instrumentation ####
 
     def measure(
         self,
@@ -94,3 +101,20 @@ class Block(Module):
             )
 
         ####### end component diagnostics #######
+
+    def flops(self, seq: int) -> float:
+        return float(self.attn.flops(seq) + self.mlp.flops(seq))
+
+
+class RoPEBlock(Block):
+    """Pre-norm transformer block with rotary query and key positions."""
+
+    #### setup ####
+
+    @classmethod
+    def components(cls) -> List[Type[Any]]:
+        return [*super().components(), RopeAttention]
+
+    def setup_attention(self) -> Attention:
+        """Rotate queries and keys before computing attention."""
+        return cast(Attention, configure(RopeAttention))

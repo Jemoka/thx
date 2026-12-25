@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from theseus.analysis import AnalysisBase
 from theseus.experiments.models.gpt import PretrainGPT
 from theseus.training.base import BaseTrainerConfig
-from theseus.model.attention.base import SelfAttention
+from theseus.model.attention import SelfAttention
 from theseus.config import field
 from theseus.model.debug import DebugInputs
 from theseus.registry import analysis

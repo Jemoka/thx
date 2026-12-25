@@ -1,384 +1,533 @@
-"""
-Base self-attention module with hook-based API and KV cache support.
+"""Attention owns the KV cache. Projectors and cores see ordinary arrays."""
 
-All Q/K/V hooks operate on (B, T, H, D) format.
-Subclasses override _project_inner/preprocess_qkv/build_mask/attn/postprocess_attn/output_proj.
-
-KV cache is activated by calling model.apply(..., mutable=['cache']).
-Without mutable=['cache'], the cache is a no-op (training mode).
-"""
-
-import math
-import os
-from typing import Any, List, Literal, Optional, Tuple, Type
-
+from collections.abc import Collection
+from dataclasses import replace
+from typing import Any, ClassVar, cast
+import flax.linen as nn
+from flax.core import unfreeze
 import jax
 import jax.numpy as jnp
-import flax.linen as nn
+from loguru import logger
 
-from theseus.base.axis import ShardingPlan
-from theseus.config import field
-from theseus.model.axes import Axes
+from theseus.config import configure, field
 from theseus.model.module import Module
-from theseus.model.masks import cache_mask
+from theseus.model.utils import can_log_cache_overflow
+from .core import Core
+from .mask import Mask
+from .modifier import FetchWith, Modifier
+from .projector import Projector, Projections
 
 
-_CUDNN_DEVICE_KINDS = ("B200", "H100", "H200", "GH200", "B100")
-_AttnBackend = Optional[Literal["xla", "cudnn"]]
-_ATTENTION_BACKEND_RESOLVED: bool = False
-_ATTENTION_BACKEND: _AttnBackend = None
+class Attention(Module):
+    """Connect a projector, mask and core. Own the layer's cache.
 
+    The projector splits tokens into heads. The core combines values.
+    The projector merges the heads back into token vectors.
 
-def _select_attention_backend() -> _AttnBackend:
-    """Pick a jax.nn.dot_product_attention `implementation` for the local hw.
-
-    Returns None to let JAX choose (safe default on CPU/TPU). Returns "cudnn"
-    on NVIDIA datacenter GPUs where the fused FMHA kernel is a large win.
-    Honors THESEUS_ATTN_BACKEND ∈ {auto, xla, cudnn} as an escape hatch.
+    Attributes:
+        PROJECTOR: Builds the input and output projections.
+        MASK: Chooses which keys each query can read.
+        CORE: Computes one result per query head.
+        MODIFIER: Optionally changes each score before softmax.
+        SUPPORTS_KV_CACHE: Whether the layer can reuse state between calls.
     """
-    global _ATTENTION_BACKEND, _ATTENTION_BACKEND_RESOLVED
-    if _ATTENTION_BACKEND_RESOLVED:
-        return _ATTENTION_BACKEND
 
-    override = os.environ.get("THESEUS_ATTN_BACKEND", "auto").lower()
-    if override == "xla":
-        _ATTENTION_BACKEND = "xla"
-        _ATTENTION_BACKEND_RESOLVED = True
-        return _ATTENTION_BACKEND
-    if override == "cudnn":
-        _ATTENTION_BACKEND = "cudnn"
-        _ATTENTION_BACKEND_RESOLVED = True
-        return _ATTENTION_BACKEND
+    PROJECTOR: ClassVar[type[Projector]]
+    MASK: ClassVar[type[Mask]]
+    MODIFIER: ClassVar[type[Modifier] | None] = None
+    CORE: ClassVar[type[Core]]
+    SUPPORTS_KV_CACHE: ClassVar[bool] = True
 
-    try:
-        device = jax.devices()[0]
-        platform = device.platform
-        kind = getattr(device, "device_kind", "") or ""
-    except Exception:
-        _ATTENTION_BACKEND = None
-        _ATTENTION_BACKEND_RESOLVED = True
-        return None
-
-    if platform == "gpu" and any(k in kind for k in _CUDNN_DEVICE_KINDS):
-        _ATTENTION_BACKEND = "cudnn"
-    else:
-        _ATTENTION_BACKEND = None
-    _ATTENTION_BACKEND_RESOLVED = True
-    return _ATTENTION_BACKEND
-
-
-class SelfAttention(Module):
-    n_embd: int = field("architecture/n_embd", default=2048)
-    n_layers: int = field("architecture/n_layers", default=32)
-    bias: bool = field("architecture/bias", default=True)
+    backend: str = field("architecture/attention/backend", default="auto")
+    attention_dtype: str = field("architecture/dtype/attention", default="auto")
+    block_size: int = field("architecture/block_size", default=512)
     dropout: float = field("architecture/dropout", default=0.0)
     bidirectional: bool = field("architecture/bidirectional", default=False)
 
-    n_head: int = field("architecture/n_head", default=16)
-    block_size: int = field("architecture/block_size", default=512)
-
     @classmethod
-    def components(cls) -> List[Type[Any]]:
-        return []
+    def components(cls) -> list[type[Any]]:
+        """Collect the settings for this layer.
 
-    @property
-    def sharding(self) -> ShardingPlan:
-        return ShardingPlan(tp=[])
-
-    def flops(self, seq: int) -> float:
-        # Q/K/V/output projections plus QK^T and attention-times-V.
-        return float(24 * seq * self.n_embd**2 + 12 * seq**2 * self.n_embd)
+        Returns:
+            The projector, mask, core and optional modifier classes.
+        """
+        children: list[type[Any]] = [cls.PROJECTOR, cls.MASK, cls.CORE]
+        if cls.MODIFIER is not None:
+            children.append(cls.MODIFIER)
+        return children
 
     def setup(self) -> None:
-        assert self.n_embd % self.n_head == 0
-        self.head_dim = self.n_embd // self.n_head
-        self.c_attn = nn.Dense(
-            3 * self.n_embd,
-            use_bias=self.bias,
-            kernel_init=nn.with_logical_partitioning(
-                jax.nn.initializers.normal(stddev=0.02),
-                (Axes.N_EMBD.value, Axes.N_ATTN.value),
-            ),
-            param_dtype=self._param_dtype,
-            dtype=self._activation_dtype,
+        """Share the projection scope to preserve existing weight and optimizer paths."""
+        self.projector: Projector = configure(self.PROJECTOR)
+        nn.share_scope(self, self.projector)
+        self.core: Core = configure(self.CORE)
+        if self.MODIFIER is not None:
+            self.modifier = configure(self.MODIFIER)
+        self.head_dtype = (
+            self._activation_dtype
+            if self.attention_dtype == "auto"
+            else self._parse_dtype(self.attention_dtype)
         )
+        self.drop = nn.Dropout(self.dropout)
 
-        self.c_proj = nn.Dense(
-            self.n_embd,
-            use_bias=self.bias,
-            kernel_init=nn.with_logical_partitioning(
-                jax.nn.initializers.normal(stddev=0.02 / math.sqrt(2 * self.n_layers)),
-                (Axes.N_EMBD_OUT.value, Axes.N_EMBD.value),
-            ),
-            param_dtype=self._param_dtype,
-            dtype=self._activation_dtype,
-        )
-
-    # ------------------------------------------------------------------
-    # Projection hooks
-    # ------------------------------------------------------------------
-
-    def _project_inner(self, x: jax.Array) -> Tuple[jax.Array, jax.Array, jax.Array]:
-        """Raw Q/K/V projection. Override in subclasses. Returns (B, T, H, D)."""
-        B, T, _C = x.shape
-        qkv = self.c_attn(x)
-        q, k, v = jnp.split(qkv, 3, axis=2)
-        q = q.reshape(B, T, self.n_head, self.head_dim)
-        k = k.reshape(B, T, self.n_head, self.head_dim)
-        v = v.reshape(B, T, self.n_head, self.head_dim)
-        return q, k, v
-
-    def project(self, x: jax.Array) -> Tuple[jax.Array, jax.Array, jax.Array]:
-        """Project input to (q, k, v). Calls _project_inner."""
-        return self._project_inner(x)
-
-    # ------------------------------------------------------------------
-    # KV cache
-    # ------------------------------------------------------------------
-
-    @nn.compact
-    def _cached_kv(
-        self,
-        k: jax.Array,
-        v: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        cache_max_len: Optional[int] = None,
-    ) -> Tuple[jax.Array, jax.Array, Optional[jax.Array]]:
-        """Update KV cache if active. k, v: (B, T, H, D).
+    def flops(self, seq: int) -> float:
+        """Count training operations for one sequence.
 
         Args:
-            cache_max_len: cache slot count. Defaults to ``self.block_size``
-                — pass an explicit value (e.g. ``prompt_max + max_new_tokens``)
-                to size the cache to actual decode need instead of the
-                model's full max-context. Must be a Python int (used in
-                shape construction).
+            seq: Number of tokens in the sequence.
 
-        Returns (k, v, cache_index_after_update) where cache_index is None
-        when cache is not active (training mode).
+        Returns:
+            Floating-point operations for projections and both attention products.
         """
-        if not self.is_mutable_collection("cache"):
-            return k, v, None
-        if self.bidirectional and not self.is_initializing():
-            raise ValueError(
-                "KV-cache decoding is incompatible with architecture.bidirectional; "
-                "run the full sequence without a cache"
+        return float(
+            self.projector.flops(seq)
+            + 12 * seq**2 * self.projector.n_head * self.projector.head_dim
+        )
+
+    def update_kv_cache(
+        self,
+        keys: jax.Array | None = None,
+        values: jax.Array | None = None,
+        padding_mask: jax.Array | None = None,
+        *,
+        payload: dict[str, Any] | None = None,
+        offset: jax.Array | None = None,
+        cache_max_len: int | None = None,
+    ) -> tuple[
+        jax.Array | None, jax.Array | None, jax.Array | None, dict[str, Any] | None
+    ]:
+        """Read or update the layer's cache.
+
+        Call `update_kv_cache()` to read without writing.
+        Pass `mutable=["cache"]` to `apply` when writing.
+
+        Pass keys, values or padding flags to store tokens.
+        Pass only a payload to replace fixed-size state.
+        This saves a recurrent matrix without allocating token slots.
+
+        For example, append C at offset 3 after a left-padded prompt.
+
+            slot                 0   1   2   3   4
+            keys and values    PAD   A   B   C   -
+            padding_mask         0   1   1   1   0
+            modifications        0   7   2   5   0
+            next free slot                       ^
+
+        A chunk outside the cache leaves every entry unchanged.
+        Discard its output. Prefill a larger cache.
+        Request `mutable=["cache", "cache_overflow"]` to collect errors
+        instead of logging them inside the decode loop.
+
+        Args:
+            keys: New keys shaped [batch, tokens, heads, key width].
+            values: New values shaped [batch, tokens, heads, value width].
+            padding_mask: Flags shaped [batch, tokens]. True marks a real
+                token. Numeric zeros become False. Other numbers become True.
+                Omit for unpadded tokens. Unused slots always read False.
+            payload: Extra arrays to save. With tokens, each array starts
+                with [batch, tokens]. For example, `{"modifications": bias}`
+                stores each bias beside its key. Without tokens, replace
+                the entire payload.
+            offset: Zero-based slot for the first new token, counting padding.
+                None starts a new prompt at slot zero.
+            cache_max_len: Slots per sequence. Defaults to the block size.
+
+        Returns:
+            The stored (keys, values, padding_mask, payload).
+            Missing entries are None. Token arrays include unused slots.
+
+        Raises:
+            ValueError: The prompt is too long, token counts differ,
+                or an append changes the fields stored during prefill.
+        """
+        stored: dict[str, Any] = {
+            name: self.get_variable("cache", name)
+            for name in (
+                "cached_key",
+                "cached_value",
+                "cached_padding_mask",
+                "cached_payload",
+            )
+        }
+        if keys is None and values is None and padding_mask is None:
+            if payload is not None:
+                if stored["cached_padding_mask"] is not None:
+                    raise ValueError("Append the payload with the incoming tokens")
+                self.put_variable("cache", "cached_payload", unfreeze(payload))
+                stored["cached_payload"] = payload
+            return (
+                stored["cached_key"],
+                stored["cached_value"],
+                stored["cached_padding_mask"],
+                stored["cached_payload"],
             )
 
-        # Check BEFORE creating variables: True only when cache was passed
-        # in (decode step), False when cache is freshly initialized (prefill).
-        is_initialized = self.has_variable("cache", "cache_index")
-
-        # Cache is requested — create or update variables
-        cache_len = cache_max_len if cache_max_len is not None else self.block_size
-        B, _T, H, D = k.shape
-        cache_shape = (B, cache_len, H, D)
-        cached_key = self.variable(
-            "cache", "cached_key", jnp.zeros, cache_shape, k.dtype
-        )
-        cached_value = self.variable(
-            "cache", "cached_value", jnp.zeros, cache_shape, v.dtype
-        )
-        cache_index = self.variable(
-            "cache", "cache_index", lambda: jnp.array(0, dtype=jnp.int32)
-        )
-        # Padding mask for cached positions: True = real token, False = padding.
-        # Initialized to all-True; prefill overwrites with actual mask.
-        cached_pad = self.variable(
-            "cache",
-            "cached_padding_mask",
-            jnp.ones,
-            (B, cache_len),
-            jnp.bool_,
-        )
-
-        if is_initialized:
-            # Decode step: k, v are (B, 1, H, D) — single new token
-            cur_index = cache_index.value
-            batch_dims = k.ndim - 3  # typically 1 (B)
-            zero = jnp.array(0, dtype=jnp.int32)
-            indices: tuple[jax.Array, ...] = (zero,) * batch_dims + (
-                cur_index,
-                zero,
-                zero,
-            )
-            k = jax.lax.dynamic_update_slice(cached_key.value, k, indices)
-            v = jax.lax.dynamic_update_slice(cached_value.value, v, indices)
-            cached_key.value = k
-            cached_value.value = v
-            new_index = cur_index + 1
-            cache_index.value = new_index
-            return k, v, new_index
-        else:
-            # Prefill: k, v are (B, T_prefill, H, D) — write into the larger cache
-            T_prefill = k.shape[1]
-            batch_dims = k.ndim - 3
-            zero = jnp.array(0, dtype=jnp.int32)
-            indices = (zero,) * batch_dims + (zero, zero, zero)
-            new_cached_k = jax.lax.dynamic_update_slice(cached_key.value, k, indices)
-            new_cached_v = jax.lax.dynamic_update_slice(cached_value.value, v, indices)
-            cached_key.value = new_cached_k
-            cached_value.value = new_cached_v
-            cache_index.value = jnp.array(T_prefill, dtype=jnp.int32)
-            # Store padding mask for decode steps
-            if padding_mask is not None:
-                pad_full = jnp.ones((B, cache_len), dtype=jnp.bool_)
-                pad_full = jax.lax.dynamic_update_slice(
-                    pad_full, padding_mask, (zero, zero)
-                )
-                cached_pad.value = pad_full
-            # Return original k, v (not full cache) — prefill uses normal causal mask
-            return k, v, None
-
-    # ------------------------------------------------------------------
-    # Attention hooks
-    # ------------------------------------------------------------------
-
-    def _positions_from_padding(
-        self, length: int, padding_mask: Optional[jax.Array]
-    ) -> jax.Array:
+        tokens = keys if keys is not None else values
+        if tokens is None:
+            tokens = padding_mask
+        assert tokens is not None
+        batch, length = tokens.shape[:2]
         if padding_mask is None:
-            return jnp.arange(length)
-        return jnp.maximum(jnp.cumsum(padding_mask, axis=-1) - 1, 0)
-
-    def _cached_positions(self, length: int, cache_index: jax.Array) -> jax.Array:
-        positions = jnp.arange(length) + cache_index
-        if self.has_variable("cache", "cached_padding_mask"):
-            pad: jax.Array = self.get_variable("cache", "cached_padding_mask")
-            cached = jnp.arange(pad.shape[-1]) < cache_index
-            n_pad = jnp.sum(cached & ~pad, axis=-1)
-            positions = positions[None, :] - n_pad[:, None]
-        return positions
-
-    def preprocess_qkv(
-        self, q: jax.Array, k: jax.Array, v: jax.Array, **kwargs: Any
-    ) -> Tuple[jax.Array, jax.Array, jax.Array]:
-        """Hook for RoPE, KV repeat, etc. Input/output: (B, T, H, D)."""
-        return q, k, v
-
-    def build_mask(
-        self,
-        t: int,
-        padding_mask: Optional[jax.Array],
-        **kwargs: Any,
-    ) -> Optional[jax.Array]:
-        """Construct attention mask. Returns bool mask or None."""
-        ci = kwargs.get("_cache_index")
-        if ci is not None:
-            mask = cache_mask(t, ci)
-            # Combine with cached padding mask so decode doesn't attend to
-            # padding positions from the prefill.
-            if self.has_variable("cache", "cached_padding_mask"):
-                pad: jax.Array = self.get_variable("cache", "cached_padding_mask")
-                mask = mask & pad[:, None, None, :]  # (B, 1, 1, T_kv)
-            return mask
-        if padding_mask is not None:
-            if self.bidirectional:
-                return padding_mask[:, None, None, :]
-            # Combine causal mask with padding mask so future tokens AND
-            # padding tokens are both blocked.
-            causal = jnp.tril(jnp.ones((t, t), dtype=jnp.bool_))[
-                None, None, :, :
-            ]  # (1, 1, T, T)
-            pad = padding_mask[:, None, None, :]  # (B, 1, 1, T)
-            return causal & pad
-        return None
-
-    def attn(
-        self,
-        q: jax.Array,
-        k: jax.Array,
-        v: jax.Array,
-        mask: Optional[jax.Array] = None,
-        **kwargs: Any,
-    ) -> jax.Array:
-        """Core attention. Input q/k/v: (B, T_q/T_kv, H, D). Output: (B, T_q, H, D)."""
-        # dot_product_attention expects (B, T, H, D) — same as our convention
-        # Compute attention in float32 for precision parity between
-        # full-sequence and cached single-token paths
-        q = q.astype(self._activation_dtype)
-        k = k.astype(self._activation_dtype)
-        v = v.astype(self._activation_dtype)
-
-        backend = _select_attention_backend()
-        # The batch dimension is unchanged here. cuDNN's fused DPA requires
-        # the bias query *sequence* dimension to match the KV sequence length.
-        # Cached prefill can have T_q < T_kv when prompts occupy only part of a
-        # fixed-size cache, so use the XLA kernel for that rollout-only shape.
-        if backend == "cudnn" and q.shape[1] != k.shape[1]:
-            backend = "xla"
-        if mask is not None:
-            # Use additive bias (-inf for masked) instead of boolean mask
-            # to ensure identical DPA kernel path as is_causal=True.
-            # The bias must carry the q/k/v dtype: the cudnn fused kernel
-            # returns NaN for an f32 bias against bf16 operands.
-            finfo = jnp.finfo(q.dtype)  # type: ignore[no-untyped-call]
-            neg = max(-1e9, float(finfo.min) / 2)
-            bias = jnp.where(mask, 0.0, neg).astype(q.dtype)
-            y = jax.nn.dot_product_attention(q, k, v, bias=bias, implementation=backend)
+            padding_mask = jnp.ones((batch, length), dtype=jnp.bool_)
+        elif padding_mask.shape != (batch, length):
+            raise ValueError("Expected one padding flag per incoming token [B,T]")
+        if values is not None and values.shape[:2] != (batch, length):
+            raise ValueError(
+                "Keys and values must have the same batch and token counts"
+            )
+        if payload is not None:
+            leaves = jax.tree.leaves(payload)
+            if not leaves or any(jnp.shape(x)[:2] != (batch, length) for x in leaves):
+                raise ValueError(
+                    "Expected one payload entry per incoming key [B,T,...]"
+                )
+        cache: dict[str, Any] = {
+            "cached_key": keys,
+            "cached_value": values,
+            "cached_padding_mask": padding_mask.astype(jnp.bool_),
+            # Linen unfreezes dictionaries between calls.
+            "cached_payload": None if payload is None else unfreeze(payload),
+        }
+        if offset is None:
+            capacity = self.block_size if cache_max_len is None else cache_max_len
+            if length > capacity:
+                raise ValueError("The prompt exceeds the requested cache capacity")
+            updated = jax.tree.map(
+                lambda x: jnp.pad(
+                    x, [(0, 0), (0, capacity - length)] + [(0, 0)] * (x.ndim - 2)
+                ),
+                cache,
+            )
+            end = jnp.asarray(length, jnp.int32)
         else:
-            y = jax.nn.dot_product_attention(
-                q, k, v, is_causal=not self.bidirectional, implementation=backend
+            expected: object = jax.tree.structure(stored)
+            if expected != jax.tree.structure(cache):
+                raise ValueError("Cached inputs must match the prompt's tree structure")
+            capacity = stored["cached_padding_mask"].shape[1]
+            previous_end: jax.Array = self.get_variable("cache", "cache_index")
+            overflow = (offset < 0) | (offset > capacity - length)
+            # Only an explicit request defers the warning. Callers using
+            # mutable=True still need to hear about a rejected write.
+            report_later = (
+                self.scope is not None
+                and isinstance(self.scope.mutable, Collection)
+                and self.sow("cache_overflow", "rejected", overflow)
             )
 
+            def reject(start: jax.Array) -> tuple[dict[str, Any], jax.Array]:
+                if not report_later and can_log_cache_overflow():
+                    jax.debug.callback(
+                        lambda slot: logger.warning(
+                            "ATTENTION | KV cache overflow at slot {}. Cannot append {} tokens "
+                            "to {} slots. Cache unchanged. Discard this output and prefill a larger cache.",
+                            slot,
+                            length,
+                            capacity,
+                        ),
+                        start,
+                    )
+                return stored, previous_end
+
+            def append(start: jax.Array) -> tuple[dict[str, Any], jax.Array]:
+                def write_slots(old: jax.Array, new: jax.Array) -> jax.Array:
+                    if report_later:
+                        # Both slices clamp to the same slots. On overflow,
+                        # write those slots back unchanged.
+                        previous = jax.lax.dynamic_slice_in_dim(
+                            old, start, length, axis=1
+                        )
+                        new = jnp.where(overflow, previous, new)
+                    return jax.lax.dynamic_update_slice_in_dim(old, new, start, axis=1)
+
+                updated = jax.tree.map(write_slots, stored, cache)
+                end = start + length
+                if report_later:
+                    end = jnp.where(overflow, previous_end, end)
+                return updated, end
+
+            # Even an untaken slice must fit its operand at trace time.
+            if length > capacity:
+                updated, end = reject(offset)
+            elif report_later:
+                # The decode loop needs no host callback or full-cache branch.
+                updated, end = append(offset)
+            else:
+                updated, end = jax.lax.cond(overflow, reject, append, offset)
+        for name, entry in updated.items():
+            if entry is not None:
+                self.put_variable("cache", name, entry)
+        self.put_variable("cache", "cache_index", end)
+        if payload is not None:
+            # Rebuild the caller's mapping types, including ordered and frozen dictionaries.
+            by_path = dict(jax.tree.leaves_with_path(updated["cached_payload"]))
+            payload = jax.tree.map_with_path(lambda path, _: by_path[path], payload)
+        return (
+            updated["cached_key"],
+            updated["cached_value"],
+            updated["cached_padding_mask"],
+            payload,
+        )
+
+    def compute_inputs(
+        self,
+        x: jax.Array,
+        padding_mask: jax.Array | None,
+        *,
+        positions: jax.Array | None,
+        cache_max_len: int | None,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[Projections, jax.Array | None, jax.Array | None, dict[str, Any] | None]:
+        """Project the incoming tokens and read any cached keys.
+
+        Cache slots include padding. Default rotary positions skip it.
+
+            tokens             PAD PAD A B | C D
+            cache slot           0   1 2 3 | 4 5
+            rotary position      -   - 0 1 | 2 3
+
+        C starts at slot 4 and rotary position 2.
+
+        Args:
+            x: Incoming vectors shaped [batch, tokens, features].
+            padding_mask: Flags shaped [batch, tokens]. True marks real tokens.
+            positions: Explicit rotary positions for this call, or None.
+            cache_max_len: Slots per sequence, including left padding.
+            payload: Extra arrays stored alongside incoming keys.
+            **kwargs: Extra inputs for the projector.
+
+        Returns:
+            Projected heads, key padding flags, query offset and payload.
+            The prompt sees only its own keys. Later calls see all slots.
+
+        Raises:
+            ValueError: Bidirectional attention cannot append cached tokens.
+        """
+        use_cache = self.SUPPORTS_KV_CACHE and self.is_mutable_collection("cache")
+        if use_cache and self.bidirectional:
+            if not self.is_initializing():
+                raise ValueError(
+                    "Bidirectional attention requires a full pass without a KV cache"
+                )
+            use_cache = False
+        offset = self.get_variable("cache", "cache_index") if use_cache else None
+        if positions is None:
+            positions = jnp.arange(x.shape[1])
+            if padding_mask is not None:
+                positions = jnp.cumsum(padding_mask, axis=1, dtype=jnp.int32) - 1
+            if offset is not None:
+                _, _, cached_padding_mask, _ = self.update_kv_cache()
+                assert cached_padding_mask is not None
+                positions = positions + cached_padding_mask.sum(axis=1, keepdims=True)
+            positions = jnp.maximum(positions, 0)
+
+        heads = self._cast_attention_heads(self.projector.input(x, positions, **kwargs))
+        if use_cache:
+            keys, values, key_padding_mask, cached_payload = self.update_kv_cache(
+                heads.k,
+                heads.v,
+                padding_mask,
+                payload=payload,
+                offset=offset,
+                cache_max_len=cache_max_len,
+            )
+            if offset is not None:
+                assert keys is not None and values is not None
+                return (
+                    replace(heads, k=keys, v=values),
+                    key_padding_mask,
+                    offset,
+                    cached_payload,
+                )
+        return heads, padding_mask, None, payload
+
+    def build_mask(self, q: jax.Array, k: jax.Array, **kwargs: Any) -> Mask:
+        """Choose which keys each query may read.
+
+        Args:
+            q: Query heads shaped [batch, queries, heads, features].
+            k: Key heads shaped [batch, keys, heads, features].
+            **kwargs: Layer options such as a sliding window.
+
+        Returns:
+            The layer's mask, or an unrestricted mask for bidirectional
+            attention. Padding applies separately.
+        """
+        mask_type = Mask if self.bidirectional else self.MASK
+        mask: Mask = configure(
+            mask_type, q_max=q.shape[1], k_max=k.shape[1], h_max=q.shape[2], parent=None
+        )
+        return mask
+
+    def compute_attn(
+        self,
+        heads: Projections,
+        mask: Mask | jax.Array,
+        padding_mask: jax.Array | None,
+        offset: jax.Array | None,
+        *,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> jax.Array:
+        """Run the core and save any new recurrent state.
+
+        Args:
+            heads: Projected queries, keys, values and any extra projections.
+            mask: A mask or boolean table. True allows a query-key pair.
+            padding_mask: Flags shaped [batch, keys]. False hides a key.
+            offset: Zero-based slot of the first query, including padding.
+            payload: Cached token data or the previous recurrent state.
+            **kwargs: Extra core inputs such as token scores.
+
+        Returns:
+            Values shaped [batch, queries, heads, value width].
+        """
+        if self.MODIFIER is not None:
+            kwargs["modifier"] = self.modifier
+        y, core_payload = self.core(
+            heads,
+            backend=self.backend,
+            mask=mask,
+            padding_mask=padding_mask,
+            offset=offset,
+            payload=payload,
+            **kwargs,
+        )
+        if (
+            self.SUPPORTS_KV_CACHE
+            and self.is_mutable_collection("cache")
+            and (heads.payload or core_payload)
+        ):
+            self.update_kv_cache(
+                payload={**(heads.payload or {}), **(core_payload or {})}
+            )
         return y
 
-    def postprocess_attn(
+    def compute_outputs(
         self,
         y: jax.Array,
-        padding_mask: Optional[jax.Array],
+        padding_mask: jax.Array | None,
+        *,
         deterministic: bool,
-        **kwargs: Any,
     ) -> jax.Array:
-        """Post-attention processing. Input/output: (B, T, H, D)."""
+        """Project heads, zero padded queries and apply dropout once.
+
+        Args:
+            y: Attended values shaped [batch, queries, heads, value width].
+            padding_mask: Flags shaped [batch, queries]. False zeros that row,
+                including any bias added by the output projection.
+            deterministic: Set True to disable dropout.
+
+        Returns:
+            Token vectors shaped [batch, queries, features].
+        """
+        y = self.projector.output(y)
         if padding_mask is not None:
-            y = y * padding_mask[:, :, None, None].astype(y.dtype)
+            y = jnp.where(padding_mask[..., None], y, 0)
+        return cast(jax.Array, self.drop(y, deterministic=deterministic))
 
-        if not deterministic and self.dropout > 0:
-            y = nn.Dropout(rate=self.dropout)(y, deterministic=False)
-
-        return y
-
-    def output_proj(self, y: jax.Array) -> jax.Array:
-        """Output projection. (B, T, C) → (B, T, C)."""
-        return self.c_proj(y)
-
-    @nn.compact
     def __call__(
         self,
         x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
         deterministic: bool = False,
-        cache_max_len: Optional[int] = None,
+        cache_max_len: int | None = None,
+        *,
+        positions: jax.Array | None = None,
+        padding_mask: jax.Array | None = None,
+        attention_mask: jax.Array | None = None,
+        modifications: Any = None,
         **kwargs: Any,
     ) -> jax.Array:
-        B, T, C = x.shape
+        """Return one vector per incoming token.
 
-        q, k, v = self.project(x)
+        Pass `mutable=["cache"]` to `apply` to save state.
+        On later calls, supply only new tokens.
 
-        # For decode steps with cache, inject correct RoPE positions
-        if self.has_variable("cache", "cache_index"):
-            ci: Any = self.get_variable("cache", "cache_index")
-            kwargs = {**kwargs, "positions": self._cached_positions(T, ci)}
-        elif "positions" not in kwargs:
-            kwargs = {
-                **kwargs,
-                "positions": self._positions_from_padding(T, padding_mask),
-            }
+        Args:
+            x: Token vectors shaped [batch, tokens, features].
+            deterministic: Set True to disable dropout.
+            cache_max_len: Token slots per sequence, including left padding.
+                Defaults to the model's block size. Recurrent layers ignore it.
+            positions: Rotary positions shaped [tokens] or [batch, tokens].
+                By default, real tokens count from zero. Explicit positions
+                leave cache slots unchanged.
+            padding_mask: Flags shaped [batch, tokens]. True means a real token.
+                False hides that key from every query. Numeric arrays are
+                cast to bool. Zero means False. Nonzero means True.
+                Omit this mask when every incoming token is real.
+            attention_mask: Boolean table shaped [batch, heads, tokens, keys].
+                True lets a query read a key. False hides it.
+                A size-one dimension broadcasts. During cached decoding,
+                keys includes unused slots. This table replaces the layer's
+                mask, including causality. Padding still hides keys.
+                Numeric tables raise ValueError.
+            modifications: Token data for the score modifier. Each array has
+                shape [batch, tokens]. The cache retains key data only.
+            **kwargs: Layer-specific inputs such as `sliding` for grouped attention.
 
-        q, k, v = self.preprocess_qkv(q, k, v, **kwargs)
-        k, v, cache_idx = self._cached_kv(
-            k, v, padding_mask=padding_mask, cache_max_len=cache_max_len
+        Returns:
+            An array with the same shape as x.
+
+        Raises:
+            TypeError: `deterministic` is not a scalar boolean.
+            ValueError: A mask has the wrong shape, the attention table
+                is nonboolean, or the prompt exceeds the cache capacity.
+        """
+        if not isinstance(deterministic, bool) and not (
+            isinstance(deterministic, jax.Array)
+            and deterministic.ndim == 0
+            and deterministic.dtype == jnp.bool_
+        ):
+            raise TypeError(
+                "deterministic must be a boolean. Pass the mask as padding_mask=mask."
+            )
+        if padding_mask is not None:
+            if padding_mask.shape != x.shape[:2]:
+                raise ValueError("Expected one padding flag per incoming token [B,T]")
+            padding_mask = padding_mask.astype(jnp.bool_)
+        payload = None
+        if (
+            modifications is not None
+            and self.MODIFIER is not None
+            and self.MODIFIER.FETCH_WITH is FetchWith.KEYVALUE
+        ):
+            payload = {"modifications": modifications}
+        heads, key_padding_mask, offset, payload = self.compute_inputs(
+            x,
+            padding_mask,
+            positions=positions,
+            cache_max_len=cache_max_len,
+            payload=payload,
+            **kwargs,
+        )
+        mask = (
+            self.build_mask(heads.q, heads.k, **kwargs)
+            if attention_mask is None
+            else attention_mask
+        )
+        if modifications is not None:
+            kwargs["modifications"] = (
+                payload["modifications"]
+                if payload is not None and "modifications" in payload
+                else modifications
+            )
+        y = self.compute_attn(
+            heads, mask, key_padding_mask, offset, payload=payload, **kwargs
+        )
+        return self.compute_outputs(
+            y.astype(self._activation_dtype),
+            padding_mask,
+            deterministic=deterministic,
         )
 
-        T_kv = k.shape[1]
-        mask = self.build_mask(T_kv, padding_mask, _cache_index=cache_idx, **kwargs)
-        y = self.attn(q, k, v, mask, **kwargs)
-        y = self.postprocess_attn(y, padding_mask, deterministic, **kwargs)
+    # ---- Projection precision ------------------------------------------
 
-        y = y.reshape(B, T, C)
-        y = self.output_proj(y)
-
-        if not deterministic and self.dropout > 0:
-            y = nn.Dropout(rate=self.dropout)(y, deterministic=False)
-
-        return y
+    @nn.nowrap
+    def _cast_attention_heads(self, heads: Projections) -> Projections:
+        """Cast only Q, K and V. Keep gates and recurrent state at their own precision."""
+        return replace(
+            heads,
+            q=heads.q.astype(self.head_dtype),
+            k=heads.k.astype(self.head_dtype),
+            v=heads.v.astype(self.head_dtype),
+        )

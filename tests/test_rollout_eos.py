@@ -19,17 +19,7 @@ class EOSRegressionInference(InferenceJob[object, object]):
     MODEL = object
 
     @staticmethod
-    def forward(
-        state,
-        params,
-        batch,
-        key=None,
-        deterministic=False,
-        mutable=None,
-        extra_variables=None,
-        cache_max_len=None,
-    ):
-        del state, params, key, deterministic, extra_variables, cache_max_len
+    def forward(state, params, batch, *, mutable=None, **kwargs):
         x_batch, _, _ = batch
         vocab_size = 16
 
@@ -102,3 +92,19 @@ def test_sampled_rollout_is_independent_of_chunk_size():
     chunked = build_inference().rollout(chunk_size=3, **kwargs)
     assert len({tuple(row) for row in full}) > 1
     assert chunked == full
+
+
+def test_generation_counts_real_tokens_in_each_prompt():
+    """The first generated token follows each row's last real prompt token."""
+    inference = build_inference()
+    inference.forward = InferenceJob.forward
+
+    def apply(variables, ids, targets, *, positions, **kwargs):
+        assert positions.shape == ids.shape
+        logits = jax.nn.one_hot(positions + 1, 16)
+        return (logits, None), {}
+
+    state = SimpleNamespace(apply_fn=apply, params=inference.state.params)
+    ids = jnp.array([[0, 0, 8, 9], [0, 7, 8, 9], [6, 7, 8, 9]])
+    result = inference._generate(state, inference.key, ids, ids != 0, 8, 0., 1.)
+    np.testing.assert_array_equal(result[:, 4:], [[2, 3, 4, 5], [3, 4, 5, 6], [4, 5, 6, 7]])

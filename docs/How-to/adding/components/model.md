@@ -13,6 +13,11 @@ A model is a Flax `nn.Module` that plugs into the config system. The smallest po
 
 The fastest path: subclass `GPT` (or any other existing model) and change only what you need.
 
+To choose which block runs at each depth, override
+[`GPT.setup_blocks()`](../extending/gpt.md#replace-the-block). Return the blocks
+in execution order and declare any new block types in `components()`.
+GPT handles embeddings, dropout, and final normalization.
+
 ```python
 # theseus/model/models/my_model.py
 from theseus.model.models.base import GPT
@@ -58,7 +63,7 @@ import optax
 
 from theseus.model.module import Module
 from theseus.model.layers import LayerNorm
-from theseus.model.block import Block
+from theseus.model.block import RoPEBlock
 from theseus.model.axes import Axes
 from theseus.base.axis import Axis, ShardingPlan
 from theseus.config import field, configure
@@ -75,7 +80,7 @@ class MyModel(Module):
     @classmethod
     def components(cls) -> List[Type[Any]]:
         # List every sub-module class so build() can collect their config fields.
-        return [Block, LayerNorm]
+        return [RoPEBlock, LayerNorm]
 
     @property
     def sharding(self) -> ShardingPlan:
@@ -96,7 +101,7 @@ class MyModel(Module):
             (self.vocab_size, self.n_embd),
             self._param_dtype,
         )
-        self.blocks = [configure(Block) for _ in range(self.n_layers)]
+        self.blocks = [configure(RoPEBlock) for _ in range(self.n_layers)]
         self.ln_f   = configure(LayerNorm)
 
     def __call__(

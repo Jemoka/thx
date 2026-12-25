@@ -113,7 +113,7 @@ with quick("/Users/houjun/theseus") as q:
 ```
 ??? example "command output"
     ```
-    {'architecture': {'dtype': {'param': 'float32', 'activation': 'bfloat16'}, 'n_embd': 128, 'n_layers': 4, 'bias': True, 'dropout': 0.0, 'n_head': 16, 'block_size': 512, 'rope': True, 'instrumentation': {'components': False, 'residual': False}, 'intermediate_size': -1, 'layer_norm_eps': 1e-05, 'vocab_size': 100288}, 'eval': {'length': -1}, 'tokenizer': {'backend': 'tiktoken', 'name': 'cl100k_base', 'huggingface': {'use_fast': True, 'use_remote_code': False}}, 'data': {'suffix': '', 'fineweb': {'snapshot': 'CC-MAIN-2022-21'}}, 'optimization': {'weight_decay': 0.1, 'beta1': 0.9, 'beta2': 0.95, 'lr': 0.0003, 'warmup_pct': 0.005, 'decay_pct': 0.01, 'final_lr_frac': 0.01}, 'training': {'batch_size': 512, 'per_device_batch_size': 4, 'tokens': 1000000000, 'warmup_pct': 0.01, 'decay_pct': 0.1, 'validation': True, 'evaluate': True, 'analyze': True, 'validation_steps': 2048}, 'logging': {'report_interval': 1, 'checkpoint_interval': 1, 'validation_interval': 512, 'remote': False}}
+    {'architecture': {'dtype': {'param': 'float32', 'activation': 'bfloat16'}, 'n_embd': 128, 'n_layers': 4, 'bias': True, 'dropout': 0.0, 'n_head': 16, 'block_size': 512, 'pos_embed': {'type': 'rope', 'sinusoidal_base': 10000.0, 'rope_theta': 10000.0}, 'instrumentation': {'components': False, 'residual': False}, 'intermediate_size': -1, 'layer_norm_eps': 1e-05, 'vocab_size': 100288}, 'eval': {'length': -1}, 'tokenizer': {'backend': 'tiktoken', 'name': 'cl100k_base', 'huggingface': {'use_fast': True, 'use_remote_code': False}}, 'data': {'suffix': '', 'fineweb': {'snapshot': 'CC-MAIN-2022-21'}}, 'optimization': {'weight_decay': 0.1, 'beta1': 0.9, 'beta2': 0.95, 'lr': 0.0003, 'warmup_pct': 0.005, 'decay_pct': 0.01, 'final_lr_frac': 0.01}, 'training': {'batch_size': 512, 'per_device_batch_size': 4, 'tokens': 1000000000, 'warmup_pct': 0.01, 'decay_pct': 0.1, 'validation': True, 'evaluate': True, 'analyze': True, 'validation_steps': 2048}, 'logging': {'report_interval': 1, 'checkpoint_interval': 1, 'validation_interval': 512, 'remote': False}}
     
     2026-09-08 19:21:44.775 | DEBUG    | theseus.job:from_node:618 - CHECKPOINT | restored job spec from checkpoint
     2026-09-08 19:21:46.714 | INFO     | theseus.training.base:__init__:187 - TOPOLOGY | 
@@ -222,7 +222,8 @@ with quick("/Users/houjun/theseus") as q:
         activation_dtype = 'bfloat16'
         n_layers = 4
         n_embd = 128
-        rope = True
+        pos_embed = 'rope'
+        sinusoidal_base = 10000.0
         block_size = 512
         dropout = 0.0
         vocab_size = 100288

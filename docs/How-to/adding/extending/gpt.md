@@ -15,21 +15,24 @@ from theseus.model.models.base import GPT
 class ScaledGPT(GPT):
     logit_scale: float = field("architecture/logit_scale", default=1.0)
 
-    def unembed(self, x):
-        return super().unembed(x) * self.logit_scale
+    def unembed(self, x, targets=None):
+        logits, _ = super().unembed(x)
+        logits = logits * self.logit_scale
+        return logits, self.loss(logits, targets) if targets is not None else None
 ```
 
-The inherited `__call__()` runs `embed → decode → unembed → loss`. In this
-example, `super().unembed()` supplies final normalization and the tied embedding
-projection; the override scales its logits.
+The inherited `__call__()` runs `embed → decode → unembed`.
+GPT computes cross-entropy in chunks inside `unembed()`. To change the
+logits first, omit targets from `super().unembed(x)` and call `self.loss()`
+on the changed logits.
 
 | Override | Contract |
 |---|---|
 | [`embed(idx, deterministic=False, **kwargs)`](#scale-embeddings) | Token IDs `[B, T]` → features `[B, T, C]` |
 | [`decode(x, padding_mask=None, deterministic=False, **kwargs)`](#change-layer-execution) | Features → features; runs the blocks |
-| [`unembed(x)`](#scale-logits) | Features → logits `[B, T, vocab_size]` |
-| [`loss(logits, targets)`](#change-the-loss) | Return a scalar loss; the base ignores targets equal to `-1` |
-| [`setup()`](#replace-the-block) and [`components()`](#replace-the-block) | Construct and declare different blocks or normalization layers |
+| [`unembed(x, targets=None)`](#scale-logits) | Return `(logits, loss)` |
+| [`loss(logits, targets)`](#change-the-loss) | Call explicitly to score logits. Ignores targets equal to `-1` |
+| [`setup_blocks()`](#replace-the-block) and [`components()`](#replace-the-block) | Construct the block stack and declare its configurable children |
 
 `__call__()` returns `(logits, loss)`, with `loss=None` when no targets are given.
 Preserve that contract for the default trainer. Forward padding masks and
@@ -41,24 +44,29 @@ The examples below override one stage at a time.
 
 ## Positional inputs
 
-GPT uses RoPE when `architecture/rope` is true. With RoPE off, it adds a
-learned absolute input table when `architecture/nope` is false (the default).
-Set `architecture/rope: false` and `architecture/nope: true` for token embeddings
-only. NoPE skips learned table allocation and addition; causal masks still apply.
-Enabling both NoPE and RoPE raises an assertion. Thoughtbubbles and Scratchbubbles
-inherit the same switch.
+Set `architecture/pos_embed/type` to one of the following values.
 
-Set `architecture/rope: false`, `architecture/nope: false` and
-`architecture/sinusoidal_positions: true` for fixed Vaswani et al. (2017,
-[section 3.5](https://arxiv.org/html/1706.03762v7#S3.SS5)) encodings:
+| Type | Input embeddings | Attention |
+|---|---|---|
+| `rope` (default) | Tokens only | Rotate queries and keys |
+| `learned` | Add the learned `wpe` table | Standard |
+| `sinusoidal` | Add fixed sine and cosine channels | Standard |
+| `nope` | Tokens only | Standard |
+
+This setting replaces the three flags `rope`, `nope` and `sinusoidal_positions`.
+For an old configuration with all three disabled, select `learned`.
+Move `sinusoidal_base` and `rope_theta` under `architecture/pos_embed`.
+Both default to 10000 for GPT. Grouped attention also reads `rope_scaling`
+and `partial_rotary_factor` from this section.
+
+The fixed encoding follows Vaswani et al. (2017,
+[section 3.5](https://arxiv.org/html/1706.03762v7#S3.SS5)).
 `PE[p, 2i] = sin(p / base**(2i / n_embd))` and
 `PE[p, 2i+1] = cos(p / base**(2i / n_embd))`.
-`architecture/sinusoidal_base` defaults to 10000. The fixed encoding allocates
-no parameter table, computes phases in FP32, and casts to the residual dtype
-before addition. Odd widths retain a final sine channel. RoPE, NoPE and
-sinusoidal positions are mutually exclusive; all false retains learned positions.
+It allocates no parameter table, computes phases in FP32, and casts to
+the residual dtype before addition. Odd widths retain a final sine channel.
 
-`setup_positions()` and `embed_positions(x, padding_mask=None)` are shared GPT
+`setup_positions()` and `positions(x, padding_mask=...)` are shared GPT
 methods used by GPT and Thoughtbubbles (including Scratchbubbles). Models that
 override setup or token embedding can call these methods to reuse the same
 positional policy. Real tokens start at position zero under left padding.
@@ -66,6 +74,13 @@ Positions are added once at input; fork copies retain source positional content.
 This option changes the positional encoding only: token embeddings retain their
 existing scale, without the original Transformer's separate square-root-width
 rescaling. Defaults and learned-position parameter paths remain unchanged.
+
+During generation, `InferenceJob` supplies `positions` to both the embedding
+and attention layers. With two left pads followed by A and B, the next
+token uses position 2 and cache slot 4. If you call `model.apply` directly
+with learned or sinusoidal embeddings, pass the continuing `positions`
+for each cached chunk. Use an integer array shaped `[tokens]` or
+`[batch, tokens]`. Without it, input embeddings count from zero in each call.
 
 ## Scale embeddings
 
@@ -88,7 +103,7 @@ class ReversedGPT(GPT):
     def decode(self, x, padding_mask=None, deterministic=False, **kwargs):
         for depth, block in enumerate(reversed(self.blocks)):
             residual = x
-            x = block(x, padding_mask=padding_mask, deterministic=deterministic)
+            x = block(x, padding_mask=padding_mask, deterministic=deterministic, **kwargs)
             self.measure(x, residual, depth, padding_mask)
         return x
 ```
@@ -100,8 +115,10 @@ changes the logits used both for prediction and for the inherited loss.
 
 ```python
 class HalfLogits(GPT):
-    def unembed(self, x):
-        return 0.5 * super().unembed(x)
+    def unembed(self, x, targets=None):
+        logits, _ = super().unembed(x)
+        logits = logits * 0.5
+        return logits, self.loss(logits, targets) if targets is not None else None
 ```
 
 ## Change the loss
@@ -112,23 +129,32 @@ Add a logit penalty, excluding ignored target positions just as the base loss do
 import jax.numpy as jnp
 
 class PenalizedLogits(GPT):
-    def loss(self, logits, targets):
+    def unembed(self, x, targets=None):
+        logits, loss = super().unembed(x, targets)
+        if loss is None:
+            return logits, None
         valid = targets != -1
         penalty = jnp.mean(logits.astype(jnp.float32) ** 2, axis=-1)
         penalty = jnp.sum(penalty * valid) / jnp.maximum(valid.sum(), 1)
-        return super().loss(logits, targets) + 1e-4 * penalty
+        return logits, loss + 1e-4 * penalty
 ```
 
 ## Replace the block
 
-You can keep `decode()`: it iterates over `self.blocks`. Base `GPT` has no `BLOCK`
-attribute or `new_block()` hook; replace the list in `setup()` instead.
+GPT calls `setup_blocks()` once during setup. Return the layers in execution
+order. Flax registers them as `blocks_0`, `blocks_1`, and so on. The inherited
+`decode()` runs them in that order.
+
+By default GPT builds `RoPEBlock` for `architecture/pos_embed/type: rope`
+and `Block` for every other position mode. This example scales the output of
+the third block in each group of four. A five-layer model scales only layer 2
+(counting from zero).
 
 ```python
 from theseus.config import configure, field
-from theseus.model.block import Block
+from theseus.model.block import RoPEBlock
 
-class ScaledBlock(Block):
+class ScaledBlock(RoPEBlock):
     scale: float = field("architecture/block_scale", default=1.0)
 
     def __call__(self, x, **kwargs):
@@ -139,20 +165,17 @@ class CustomBlocksGPT(GPT):
     def components(cls):
         return [*super().components(), ScaledBlock]
 
-    def setup(self):
-        super().setup()  # Keep embeddings, dropout, and final normalization.
-        self.blocks = [
-            configure(ScaledBlock, name=f"custom_blocks_{i}")
+    def setup_blocks(self):
+        return [
+            configure(ScaledBlock if i % 4 == 2 else RoPEBlock)
             for i in range(self.n_layers)
         ]
 ```
 
-The explicit names avoid colliding with the blocks assigned by `super().setup()`.
-They also change checkpoint parameter paths; restoring an existing GPT checkpoint
-needs matching names or checkpoint surgery.
+Both block types in this example use rotary attention. To follow the configured
+position mode for other layers, start with `blocks = list(super().setup_blocks())`,
+replace the entries you want to change and return `blocks`.
 
-**Add new configurable children to `components()`**, the component list used for
-configuration discovery. Here it makes `architecture/block_scale` available.
-Preserve the inherited list when you call `super().setup()`, because that setup
-still configures the original children. There is no separate global component
-registry, and listing a class does not install it: `setup()` does that.
+**Add new configurable children to `components()`** so that `gather()` finds
+their settings. Here it makes `architecture/block_scale` available. The
+`setup_blocks()` override controls which layers use that setting.

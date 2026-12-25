@@ -1,4 +1,4 @@
-from typing import Optional, List, Type, Any
+from typing import List, Type, Any
 
 import jax
 import flax.linen as nn
@@ -7,7 +7,7 @@ from theseus.base.axis import ShardingPlan
 from theseus.config import field, configure
 from theseus.model.module import Module
 from theseus.model.layers import LayerNorm, NeoXMLP
-from theseus.model.attention.grouped import GroupedSelfAttention
+from theseus.model.attention import GroupedSelfAttention
 
 
 class GPTNeoXDecoderBlock(Module):
@@ -29,34 +29,16 @@ class GPTNeoXDecoderBlock(Module):
 
     def setup(self) -> None:
         self.ln_1 = configure(LayerNorm)
-        self.attn = configure(GroupedSelfAttention)
+        self.attn = configure(GroupedSelfAttention, use_sliding_window=False)
         self.ln_2 = configure(LayerNorm)
         self.mlp = configure(NeoXMLP)
         self.dropout_layer = nn.Dropout(rate=self.dropout)
 
-    def __call__(
-        self,
-        x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        deterministic: bool = False,
-        positions: Optional[jax.Array] = None,
-    ) -> jax.Array:
-        attn_out = self.attn(
-            self.ln_1(x),
-            padding_mask=padding_mask,
-            deterministic=deterministic,
-            sliding=False,
-            positions=positions,
-        )
-        attn_out = self.dropout_layer(attn_out, deterministic=deterministic)
-
-        if self.use_parallel_residual:
-            mlp_out = self.mlp(self.ln_2(x), deterministic=deterministic)
-            mlp_out = self.dropout_layer(mlp_out, deterministic=deterministic)
-            x = x + attn_out + mlp_out
-        else:
-            x = x + attn_out
-            mlp_out = self.mlp(self.ln_2(x), deterministic=deterministic)
-            mlp_out = self.dropout_layer(mlp_out, deterministic=deterministic)
-            x = x + mlp_out
+    def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
+        deterministic = kwargs.get("deterministic", False)
+        attn_out = self.attn(self.ln_1(x), **kwargs)
+        residual = x + self.dropout_layer(attn_out, deterministic=deterministic)
+        mlp_input = x if self.use_parallel_residual else residual
+        mlp_out = self.mlp(self.ln_2(mlp_input), **kwargs)
+        x = residual + self.dropout_layer(mlp_out, deterministic=deterministic)
         return x

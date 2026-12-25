@@ -29,18 +29,17 @@ def test_unembedding_and_loss_precision(model_type, dtype):
         variables = model.init(jax.random.key(0), x, method=model.unembed)
 
         def loss(params):
-            logits = model.apply({"params": params}, x, method=model.unembed)
+            logits, value = model.apply({"params": params}, x, targets, method=model.unembed)
             assert logits.dtype == jnp.dtype(dtype)
-            return model.apply({"params": params}, logits, targets, method=model.loss)
+            return value
 
         params = jax.tree.map(lambda p: p.astype(dtype), variables["params"])
         value, grads = jax.value_and_grad(loss)(params)
         assert value.dtype == jnp.float32
         assert jnp.isfinite(value)
         assert all(p.dtype == jnp.dtype(dtype) for p in jax.tree.leaves(grads))
-        dots = [
-            eqn for eqn in jax.make_jaxpr(loss)(params).jaxpr.eqns
-            if eqn.primitive.name == "dot_general"
-        ]
-        assert len(dots) == 1
-        assert all(v.aval.dtype == jnp.dtype(dtype) for v in dots[0].invars)
+        # Lowering includes the projection inside the custom VJP.
+        program = jax.jit(loss).lower(params).as_text()
+        dot, = (line for line in program.splitlines() if "stablehlo.dot_general" in line)
+        element = "bf16" if dtype == "bfloat16" else "f32"
+        assert dot.count(f"x{element}>") == 3  # Both inputs and the result.

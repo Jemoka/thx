@@ -25,6 +25,12 @@ class Chip(BaseModel):
     name: Annotated[str, Field(description="name of hardware")]
     display_name: Annotated[str, Field(description="display name for logs")]
     memory: Annotated[int, Field(description="bytes of memory per chip")]
+    l2_cache_bytes: int | None = Field(
+        default=None, description="Shared L2 capacity in bytes, when known"
+    )
+    sm_count: int | None = Field(
+        default=None, description="Streaming multiprocessors per GPU, when known"
+    )
     flops: TheoreticalFLOPS = Field(default_factory=TheoreticalFLOPS)
 
 
@@ -41,14 +47,29 @@ SUPPORTED_CHIPS: dict[str, Chip] = {
         name="gb10",
         display_name="Nvidia GB10",
         memory=int(64 * 1024**3),
+        l2_cache_bytes=24 * 1024**2,
+        sm_count=48,
         flops=TheoreticalFLOPS(bfloat16=None, float32=None),
     ),
+    # https://www.amd.com/content/dam/amd/en/documents/corporate/events/computex-2024-keynote.pdf#page=75
+    "b100": Chip(name="b100", display_name="Nvidia B100", memory=192 * 1024**3),
+    # Use the smaller HBM3 variant when the device name omits capacity.
+    # https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/
+    "gh200": Chip(name="gh200", display_name="Nvidia GH200", memory=96 * 1024**3),
     # HGX B200: 36 sparse BF16 PFLOP/s / 2 / 8 GPUs; 600 FP32 / 8.
     # https://www.nvidia.com/en-us/data-center/hgx/
     "b200": Chip(
         name="b200",
         display_name="Nvidia B200",
         memory=int(192 * 1024**3),
+        flops=TheoreticalFLOPS(bfloat16=2250.0, float32=75.0),
+    ),
+    # HGX B300 has the same dense BF16 and FP32 peaks as HGX B200.
+    # https://docs.nvidia.com/dgx/dgxb300-user-guide/introduction-to-dgxb300.html
+    "b300": Chip(
+        name="b300",
+        display_name="Nvidia B300",
+        memory=int(288 * 1024**3),
         flops=TheoreticalFLOPS(bfloat16=2250.0, float32=75.0),
     ),
     # SXM; published BF16 1,979 includes sparsity, so divide by two.
@@ -96,6 +117,8 @@ SUPPORTED_CHIPS: dict[str, Chip] = {
         name="b6000",
         display_name="Nvidia RTX Pro 6000",
         memory=int(96 * 1024**3),
+        l2_cache_bytes=128 * 1024**2,
+        sm_count=188,
         flops=TheoreticalFLOPS(bfloat16=467.80416, float32=120.0),
     ),
     # Smaller Ampere cards; leave precision-specific peaks unclaimed.
@@ -138,6 +161,8 @@ SUPPORTED_CHIPS: dict[str, Chip] = {
         name="l40s",
         display_name="Nvidia L40S",
         memory=int(48 * 1024**3),
+        l2_cache_bytes=96 * 1024**2,
+        sm_count=142,
         flops=TheoreticalFLOPS(bfloat16=362.05, float32=91.6),
     ),
     # TPUs

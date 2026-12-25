@@ -10,7 +10,7 @@ The analysis job follows a very similar API as `trainer.debug()`. I would [look 
 ```python
 from theseus.analysis import AnalysisBase
 from theseus.experiments.models.gpt import PretrainGPT
-from theseus.model.attention.base import SelfAttention
+from theseus.model.attention import SelfAttention
 from theseus.registry import analysis, job
 
 @analysis("my/gpt/activations")

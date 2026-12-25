@@ -4,7 +4,7 @@ Vision keys in the HF checkpoint are skipped: loader is tolerant via
 ``strict=False`` on roundtrip.
 """
 
-from typing import Any, List, Optional, Tuple, Type
+from typing import Any, List, Optional, Sequence, Tuple, Type
 
 import flax.linen as nn
 import jax
@@ -18,9 +18,10 @@ from theseus.base.axis import Axis
 from theseus.base.axis import ShardingPlan
 from theseus.config import configure, field, patch
 from theseus.model.axes import Axes
-from theseus.model.block.qwen_3_5 import Qwen3_5DecoderBlock
+from theseus.model.block.qwen_3_5 import Qwen3_5DecoderBlock, Qwen3_5LinearDecoderBlock
 from theseus.model.layers import RMSNorm
 from theseus.model.module import Module
+from theseus.model.unembed import unembed
 
 try:
     import torch
@@ -35,9 +36,9 @@ class Qwen3_5(Module):
     n_kv_head: int = field("architecture/n_kv_head", default=2)
     head_dim: int = field("architecture/head_dim", default=256)
     intermediate_size: int = field("architecture/intermediate_size", default=3584)
-    rope_theta: float = field("architecture/rope_theta", default=10000000.0)
+    rope_theta: float = field("architecture/pos_embed/rope_theta", default=10000000.0)
     partial_rotary_factor: float = field(
-        "architecture/partial_rotary_factor", default=0.25
+        "architecture/pos_embed/partial_rotary_factor", default=0.25
     )
     rms_norm_eps: float = field("architecture/rms_norm_eps", default=1e-6)
     block_size: int = field("architecture/block_size", default=262144)
@@ -76,10 +77,7 @@ class Qwen3_5(Module):
 
     @classmethod
     def components(cls) -> List[Type[Any]]:
-        return [Qwen3_5DecoderBlock, RMSNorm]
-
-    def _make_block(self, layer_type: str) -> Any:
-        return configure(Qwen3_5DecoderBlock, layer_type=layer_type)
+        return [Qwen3_5DecoderBlock, Qwen3_5LinearDecoderBlock, RMSNorm]
 
     def flops(self, seq: int) -> float:
         return float(
@@ -107,49 +105,43 @@ class Qwen3_5(Module):
             self._param_dtype,
         )
         self.drop = nn.Dropout(rate=self.dropout)
-        types = (
-            list(self.layer_types)
-            if self.layer_types
-            else ["full_attention"] * self.n_layers
-        )
-        assert len(types) == self.n_layers, (
-            f"layer_types has {len(types)} entries but n_layers={self.n_layers}"
-        )
-        self.blocks = [self._make_block(lt) for lt in types]
+        self.blocks = self.setup_blocks()
         self.ln_f = configure(RMSNorm, centered=True)
+
+    def setup_blocks(self) -> Sequence[Qwen3_5DecoderBlock]:
+        """Build blocks in checkpoint order, defaulting to full attention."""
+        types = self.layer_types or ["full_attention"] * self.n_layers
+        if len(types) != self.n_layers:
+            raise ValueError(
+                f"Expected {self.n_layers} layer_types entries, got {len(types)}"
+            )
+        blocks = []
+        for i, name in enumerate(types):
+            if name == "full_attention":
+                blocks.append(configure(Qwen3_5DecoderBlock))
+            elif name == "linear_attention":
+                blocks.append(configure(Qwen3_5LinearDecoderBlock))
+            else:
+                raise ValueError(f"Unknown Qwen 3.5 layer type at layer {i}: {name!r}")
+        return blocks
 
     def embed(self, idx: jax.Array, deterministic: bool = False) -> Any:
         wte = jnp.asarray(self.wte)
         x = jnp.take(wte, idx, axis=0).astype(self._activation_dtype)
         return self.drop(x, deterministic=deterministic)
 
-    def decode(
-        self,
-        x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        deterministic: bool = False,
-        cache_max_len: Optional[int] = None,
-    ) -> jax.Array:
-        b, t, _ = x.shape
-        if padding_mask is None:
-            positions = jnp.arange(t)
-        else:
-            positions = jnp.maximum(jnp.cumsum(padding_mask, axis=-1) - 1, 0)
+    def decode(self, x: jax.Array, **kwargs: Any) -> jax.Array:
         for block in self.blocks:
-            x = block(
-                x,
-                padding_mask=padding_mask,
-                deterministic=deterministic,
-                positions=positions,
-                cache_max_len=cache_max_len,
-            )
+            x = block(x, **kwargs)
         return x
 
-    def unembed(self, x: jax.Array) -> Any:
+    def unembed(
+        self, x: jax.Array, targets: jax.Array | None = None
+    ) -> tuple[jax.Array, jax.Array | None]:
         x = self.ln_f(x)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
-        return jnp.einsum("bth,vh->btv", x, head)
+        return unembed(x, head, targets)
 
     def loss(self, logits: jax.Array, targets: jax.Array) -> jax.Array:
         logits_f32 = logits.astype(jnp.float32)
@@ -169,18 +161,13 @@ class Qwen3_5(Module):
         targets: Optional[jax.Array] = None,
         padding_mask: Optional[jax.Array] = None,
         deterministic: bool = False,
-        cache_max_len: Optional[int] = None,
+        **kwargs: Any,
     ) -> Tuple[Any, Optional[Any]]:
         x = self.embed(idx, deterministic)
         x = self.decode(
-            x,
-            padding_mask=padding_mask,
-            deterministic=deterministic,
-            cache_max_len=cache_max_len,
+            x, padding_mask=padding_mask, deterministic=deterministic, **kwargs
         )
-        logits = self.unembed(x)
-        loss_val = self.loss(logits, targets) if targets is not None else None
-        return logits, loss_val
+        return self.unembed(x, targets)
 
     @classmethod
     def from_pretrained(
@@ -255,8 +242,10 @@ def _arch_from_hf(cfg: Any, param_dtype: str, activation_dtype: str) -> Any:
         "vocab_size": cfg.vocab_size,
         "dropout": 0.0,
         "attn_dropout": float(cfg.attention_dropout),
-        "rope_theta": float(rope.get("rope_theta", 10000.0)),
-        "partial_rotary_factor": float(rope.get("partial_rotary_factor", 1.0)),
+        "pos_embed": {
+            "rope_theta": float(rope.get("rope_theta", 10000.0)),
+            "partial_rotary_factor": float(rope.get("partial_rotary_factor", 1.0)),
+        },
         "rms_norm_eps": float(cfg.rms_norm_eps),
         "bias": False,
         "attention_bias": bool(cfg.attention_bias),

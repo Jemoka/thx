@@ -33,8 +33,8 @@ when adding parameters, `setup()`.
 parameter axes. Reuse it when those conventions still apply. Preserve dropout's
 `deterministic` control in a custom forward method.
 
-Install the class as `self.mlp` in a [block](block.md) and include it in that
-block's `components()`.
+Return the configured layer from [`Block.setup_mlp()`](block.md#replace-a-child)
+and include its class in the block's `components()`.
 
 These examples use the `MLP` import above and keep input/output shape `[B, T, C]`.
 

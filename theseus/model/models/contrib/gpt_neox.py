@@ -11,6 +11,7 @@ from theseus.config import field, configure, patch
 from omegaconf import OmegaConf
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.unembed import unembed
 from theseus.model.block.gpt_neox import GPTNeoXDecoderBlock
 from theseus.model.layers import LayerNorm
 
@@ -29,9 +30,9 @@ class GPTNeoX(Module):
     n_head: int = field("architecture/n_head", default=32)
     n_kv_head: int = field("architecture/n_kv_head", default=-1)
     intermediate_size: int = field("architecture/intermediate_size", default=8192)
-    rope_theta: float = field("architecture/rope_theta", default=10000.0)
+    rope_theta: float = field("architecture/pos_embed/rope_theta", default=10000.0)
     partial_rotary_factor: float = field(
-        "architecture/partial_rotary_factor", default=1.0
+        "architecture/pos_embed/partial_rotary_factor", default=1.0
     )
     layer_norm_eps: float = field("architecture/layer_norm_eps", default=1e-5)
     block_size: int = field("architecture/block_size", default=2048)
@@ -99,32 +100,18 @@ class GPTNeoX(Module):
         x = self.drop(x, deterministic=deterministic)
         return x
 
-    def decode(
-        self,
-        x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        deterministic: bool = False,
-    ) -> jax.Array:
-        b, t, _ = x.shape
-        if padding_mask is None:
-            positions = jnp.arange(t)
-        else:
-            positions = jnp.maximum(jnp.cumsum(padding_mask, axis=-1) - 1, 0)
+    def decode(self, x: jax.Array, **kwargs: Any) -> jax.Array:
         for block in self.blocks:
-            x = block(
-                x,
-                padding_mask=padding_mask,
-                deterministic=deterministic,
-                positions=positions,
-            )
+            x = block(x, **kwargs)
         return x
 
-    def unembed(self, x: jax.Array) -> Any:
+    def unembed(
+        self, x: jax.Array, targets: jax.Array | None = None
+    ) -> tuple[jax.Array, jax.Array | None]:
         x = self.ln_f(x)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
-        logits = jnp.einsum("bth,vh->btv", x, head)
-        return logits
+        return unembed(x, head, targets)
 
     def loss(self, logits: jax.Array, targets: jax.Array) -> jax.Array:
         logits_f32 = logits.astype(jnp.float32)
@@ -145,6 +132,7 @@ class GPTNeoX(Module):
         targets: Optional[jax.Array] = None,
         padding_mask: Optional[jax.Array] = None,
         deterministic: bool = False,
+        **kwargs: Any,
     ) -> Tuple[Any, Optional[Any]]:
         b, t = idx.shape
         assert t <= self.block_size, (
@@ -152,10 +140,10 @@ class GPTNeoX(Module):
         )
 
         x = self.embed(idx, deterministic)
-        x = self.decode(x, padding_mask=padding_mask, deterministic=deterministic)
-        logits = self.unembed(x)
-        loss_val = self.loss(logits, targets) if targets is not None else None
-        return logits, loss_val
+        x = self.decode(
+            x, padding_mask=padding_mask, deterministic=deterministic, **kwargs
+        )
+        return self.unembed(x, targets)
 
     @classmethod
     def from_pretrained(
@@ -207,8 +195,10 @@ class GPTNeoX(Module):
                     "vocab_size": cfg.vocab_size,
                     "dropout": float(cfg.hidden_dropout),
                     "attn_dropout": float(cfg.attention_dropout),
-                    "rope_theta": float(rope_theta),
-                    "partial_rotary_factor": float(partial_factor),
+                    "pos_embed": {
+                        "rope_theta": float(rope_theta),
+                        "partial_rotary_factor": float(partial_factor),
+                    },
                     "layer_norm_eps": float(cfg.layer_norm_eps),
                     "bias": cfg.mlp_bias if hasattr(cfg, "mlp_bias") else True,
                     "attention_bias": cfg.attention_bias
@@ -393,7 +383,7 @@ def _to_hf_state_dict(
         sd[prefix + "input_layernorm.weight"] = torch.tensor(
             grab([block_key, "ln_1", "weight"]), dtype=torch.float32
         )
-        if "bias" in grab([block_key, "ln_1"]):
+        if "bias" in p[block_key]["ln_1"]:
             sd[prefix + "input_layernorm.bias"] = torch.tensor(
                 grab([block_key, "ln_1", "bias"]), dtype=torch.float32
             )
@@ -401,7 +391,7 @@ def _to_hf_state_dict(
         sd[prefix + "post_attention_layernorm.weight"] = torch.tensor(
             grab([block_key, "ln_2", "weight"]), dtype=torch.float32
         )
-        if "bias" in grab([block_key, "ln_2"]):
+        if "bias" in p[block_key]["ln_2"]:
             sd[prefix + "post_attention_layernorm.bias"] = torch.tensor(
                 grab([block_key, "ln_2", "bias"]), dtype=torch.float32
             )
@@ -415,7 +405,7 @@ def _to_hf_state_dict(
         q_r = q_w.reshape(hidden, num_heads, head_dim)
         k_r = k_w.reshape(hidden, num_heads, head_dim)
         v_r = v_w.reshape(hidden, num_heads, head_dim)
-        qkv = jnp.stack([q_r, k_r, v_r], axis=2).reshape(hidden, 3 * hidden)
+        qkv = np.stack([q_r, k_r, v_r], axis=2).reshape(hidden, 3 * hidden)
         sd[prefix + "attention.query_key_value.weight"] = torch.tensor(
             qkv.T, dtype=torch.float32
         )
@@ -426,14 +416,14 @@ def _to_hf_state_dict(
         q_b_r = q_b.reshape(num_heads, head_dim)
         k_b_r = k_b.reshape(num_heads, head_dim)
         v_b_r = v_b.reshape(num_heads, head_dim)
-        qkv_b = jnp.stack([q_b_r, k_b_r, v_b_r], axis=1).reshape(3 * hidden)
+        qkv_b = np.stack([q_b_r, k_b_r, v_b_r], axis=1).reshape(3 * hidden)
         sd[prefix + "attention.query_key_value.bias"] = torch.tensor(
             qkv_b, dtype=torch.float32
         )
 
         o_w = grab([block_key, "attn", "o_proj", "kernel"])
         sd[prefix + "attention.dense.weight"] = torch.tensor(o_w.T, dtype=torch.float32)
-        if "bias" in grab([block_key, "attn", "o_proj"]):
+        if "bias" in p[block_key]["attn"]["o_proj"]:
             sd[prefix + "attention.dense.bias"] = torch.tensor(
                 grab([block_key, "attn", "o_proj", "bias"]), dtype=torch.float32
             )
@@ -458,7 +448,7 @@ def _to_hf_state_dict(
     sd["gpt_neox.final_layer_norm.weight"] = torch.tensor(
         grab(["ln_f", "weight"]), dtype=torch.float32
     )
-    if "bias" in grab(["ln_f"]):
+    if "bias" in p["ln_f"]:
         sd["gpt_neox.final_layer_norm.bias"] = torch.tensor(
             grab(["ln_f", "bias"]), dtype=torch.float32
         )

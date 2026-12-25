@@ -165,8 +165,10 @@ class Debugger:
         def discover(
             next_call: Callable[..., Any], args: Any, kwargs: Any, context: Any
         ) -> Any:
-            if context.method_name == "__call__" and isinstance(
-                context.module, module_type
+            if (
+                context.method_name == "__call__"
+                and context.module.scope is not None
+                and isinstance(context.module, module_type)
             ):
                 paths[context.module.path] = None
             return next_call(*args, **kwargs)
@@ -179,6 +181,8 @@ class Debugger:
         self, next_call: Callable[..., Any], args: Any, kwargs: Any, context: Any
     ) -> Any:
         module = context.module
+        if module.scope is None:
+            return next_call(*args, **kwargs)
         if self._obj is None:
             if context.method_name == "__call__" and module.path == self._path:
                 bound = inspect.signature(context.orig_method).bind(*args, **kwargs)

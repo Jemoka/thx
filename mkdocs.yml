@@ -107,7 +107,15 @@ nav:
         - Module: How-to/adding/extending/module.md
         - GPT: How-to/adding/extending/gpt.md
         - Transformer Block: How-to/adding/extending/block.md
-        - Attention: How-to/adding/extending/attention.md
+        - Attention:
+          - Overview: How-to/adding/extending/attention/index.md
+          - Layer: How-to/adding/extending/attention/layer.md
+          - Projector: How-to/adding/extending/attention/projector.md
+          - Mask: How-to/adding/extending/attention/mask.md
+          - Modifier: How-to/adding/extending/attention/modifier.md
+          - Core: How-to/adding/extending/attention/core.md
+          - Backend Selection: How-to/adding/extending/attention/dwim.md
+          - Backend: How-to/adding/extending/attention/backend.md
         - MLP: How-to/adding/extending/mlp.md
         - Mixture of Experts: How-to/adding/extending/moe.md
   - Design:
@@ -115,6 +123,7 @@ nav:
     - Sharp Edges: Design/sharp.md
     - Experiment DAG and Storage: Design/dag.md
     - Available Chips: Design/chips.md
+    - Attention Backends: Design/attention-backends.md
     - Sharding Design: Design/sharding.md
     - Config System: Design/config.md
     - Analysis and Plotting: Design/plot.md

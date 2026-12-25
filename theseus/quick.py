@@ -29,7 +29,7 @@ Time travel debugging (a checkpoint from a base trainer):
     import jax
     import matplotlib.pyplot as plt
     import seaborn as sns
-    from theseus.model.attention.base import SelfAttention
+    from theseus.model.attention import SelfAttention
 
     with quick("/path/to/theseus") as q:
         q.find().spec(run="source").checkpoint().resume()
@@ -40,7 +40,7 @@ Time travel debugging (a checkpoint from a base trainer):
         with job.debug(paths[0]) as (layer, inputs):
             x = inputs.x
             print("Captured input:", x.shape, x[0, 0, :8])
-            projected = layer.c_attn(x)  # GPT SelfAttention's existing projection
+            projected = layer.projector.c_attn(x)  # GPT SelfAttention's existing projection
             ax = sns.heatmap(jax.device_get(projected[0]))
             ax.set(xlabel="QKV feature", ylabel="Token", title="Checkpoint projection")
             plt.show()

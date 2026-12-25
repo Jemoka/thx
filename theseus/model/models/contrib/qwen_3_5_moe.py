@@ -16,7 +16,11 @@ from loguru import logger
 from omegaconf import OmegaConf
 
 from theseus.config import configure, field, patch
-from theseus.model.block.qwen_3_5 import Qwen3_5MoEDecoderBlock
+from theseus.model.block.qwen_3_5 import (
+    Qwen3_5LinearMoEDecoderBlock,
+    Qwen3_5MoEDecoderBlock,
+)
+from theseus.model.layers import RMSNorm
 from theseus.model.models.contrib.qwen_3_5 import (
     Qwen3_5,
     _arch_from_hf,
@@ -53,10 +57,24 @@ class Qwen3_5MoE(Qwen3_5):
 
     @classmethod
     def components(cls) -> List[Type[Any]]:
-        return [Qwen3_5MoEDecoderBlock]
+        return [Qwen3_5MoEDecoderBlock, Qwen3_5LinearMoEDecoderBlock, RMSNorm]
 
-    def _make_block(self, layer_type: str) -> Any:
-        return configure(Qwen3_5MoEDecoderBlock, layer_type=layer_type)
+    def setup_blocks(self) -> list[Qwen3_5MoEDecoderBlock]:
+        """Build MoE blocks in checkpoint order, defaulting to full attention."""
+        types = self.layer_types or ["full_attention"] * self.n_layers
+        if len(types) != self.n_layers:
+            raise ValueError(
+                f"Expected {self.n_layers} layer_types entries, got {len(types)}"
+            )
+        blocks = []
+        for i, name in enumerate(types):
+            if name == "full_attention":
+                blocks.append(configure(Qwen3_5MoEDecoderBlock))
+            elif name == "linear_attention":
+                blocks.append(configure(Qwen3_5LinearMoEDecoderBlock))
+            else:
+                raise ValueError(f"Unknown Qwen 3.5 layer type at layer {i}: {name!r}")
+        return blocks
 
     @classmethod
     def from_pretrained(

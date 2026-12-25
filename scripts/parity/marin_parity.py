@@ -67,7 +67,14 @@ def main() -> None:
         )
 
     cfg = hf.config
-    rope_theta = getattr(cfg, "rope_theta", 500000.0)
+    rope_scaling = dict(
+        getattr(cfg, "rope_parameters", None)
+        or getattr(cfg, "rope_scaling", None)
+        or {}
+    )
+    rope_theta = rope_scaling.pop("rope_theta", getattr(cfg, "rope_theta", 500000.0))
+    if "type" in rope_scaling and "rope_type" not in rope_scaling:
+        rope_scaling["rope_type"] = rope_scaling.pop("type")
 
     # Keep state_dict as torch bf16 tensors (shares storage with model).
     # After del hf, only sd keeps the storage alive (~16 GB for 8B).
@@ -89,13 +96,16 @@ def main() -> None:
                 "vocab_size": cfg.vocab_size,
                 "dropout": 0.0,
                 "attn_dropout": float(cfg.attention_dropout),
-                "rope_theta": float(rope_theta),
+                "pos_embed": {
+                    "rope_theta": float(rope_theta),
+                    "rope_scaling": rope_scaling or False,
+                    "partial_rotary_factor": 1.0,
+                },
                 "rms_norm_eps": float(cfg.rms_norm_eps),
                 "bias": cfg.mlp_bias if hasattr(cfg, "mlp_bias") else False,
                 "attention_bias": cfg.attention_bias
                 if hasattr(cfg, "attention_bias")
                 else False,
-                "partial_rotary_factor": 1.0,
                 "use_sliding_window": False,
                 "sliding_window": -1,
                 "dtype": {"param": "float32", "activation": "float32"},

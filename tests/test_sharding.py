@@ -17,7 +17,7 @@ from theseus.checkpoint import CheckpointManager
 from theseus.inference.base import InferenceJob
 from theseus.model.module import Module
 from theseus.model import models
-from theseus.model.axes import Axes
+from theseus.model.axes import Axes, get_local_size_for
 from theseus.config import build, configuration, configure
 from theseus.training.base import BaseTrainer
 from theseus.training.optimizers import AdamW, Muon
@@ -27,6 +27,19 @@ from theseus.training.optimizers.muon import MuonConfig
 pytestmark = pytest.mark.skipif(
     jax.device_count() != 4, reason="Run with JAX_NUM_CPU_DEVICES=4"
 )
+
+
+def test_get_local_size_for():
+    """Only divide by axes that an outer shard_map hasn't already split."""
+    mesh = jax.sharding.AbstractMesh(
+        (2, 2), ("host", "device"),
+        axis_types=(jax.sharding.AxisType.Manual, jax.sharding.AxisType.Auto),
+    )
+    rules = ((Axes.N_ATTN.value, ("host", "device")),)
+    with jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(rules):
+        assert get_local_size_for(Axes.N_ATTN, 8) == 4
+        assert get_local_size_for(Axes.N_ATTN, 5) == 5
+        assert get_local_size_for(Axes.BATCH, 8) == 8
 
 
 class TinyModel(Module):
@@ -488,7 +501,7 @@ def test_gpt_embedding_storage_and_updates(trainer_factory, policy, activation_c
     cfg.architecture.n_head = 4
     cfg.architecture.vocab_size = 32
     cfg.architecture.block_size = 8
-    cfg.architecture.rope = False
+    cfg.architecture.pos_embed.type = "learned"
     cfg.architecture.dropout = 0.0
     cfg.architecture.dtype.activation = "float32"
     cfg.architecture.dtype.param = "float32"
@@ -547,3 +560,25 @@ def test_compute_gradients_override_replaces_backprop(trainer_factory):
     trainer.state, *_ = step(trainer.state, batch, jax.random.PRNGKey(9), 2)
     # 2 micro-batches of 1/S unit grads sum to 1, so SGD moves each weight by -lr.
     assert_values(trainer.state.params, jax.tree.map(lambda p: p - 0.001, before))
+
+
+def test_trainer_replicates_random_keys(tmp_path):
+    """Initialize and sample dropout from identical keys on every replica."""
+    from theseus.base import ExecutionSpec
+    from tests.test_stack_e2e import TinyTrainer
+
+    cfg = build(*TinyTrainer.config())
+    cfg.training.batch_size = 4
+    spec = ExecutionSpec.local(str(tmp_path), shard=ShardingPolicy(tp=2))
+    with configuration(cfg):
+        trainer = TinyTrainer(spec)
+        try:
+            keys = (trainer.key, trainer.init_key, trainer.dropout_key)
+            expected = jax.random.split(jax.random.PRNGKey(0), 3)
+            for key, reference in zip(keys, expected, strict=True):
+                assert key.sharding.is_equivalent_to(NamedSharding(trainer.mesh, P()), 1)
+                assert len(key.addressable_shards) == 4
+                for shard in key.addressable_shards:
+                    np.testing.assert_array_equal(shard.data, reference)
+        finally:
+            trainer.finish()

@@ -34,7 +34,9 @@ import flax
 from loguru import logger
 
 
+from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
+from theseus.model.utils import can_log_cache_overflow
 from theseus.job import CheckpointedJob, LoggingJob
 from theseus.base import Axis, ExecutionSpec, Node, PyTree
 from theseus.config import configure, current_config, field
@@ -306,6 +308,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         mutable: Optional[list[str] | tuple[str, ...]] = None,
         extra_variables: Optional[dict[str, Any]] = None,
         cache_max_len: Optional[int] = None,
+        **kwargs: Any,
     ) -> Any:
         """Forward pass with optional mutable variable collections (e.g. KV cache).
 
@@ -318,6 +321,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
                 size their KV cache to actual decode need rather than the
                 model's full ``block_size``. Only forwarded when not None,
                 so models that don't accept it are unaffected.
+            **kwargs: Additional model options passed to the decoder.
 
         Returns:
             (logits, loss, meta) when mutable is None.
@@ -336,10 +340,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         if extra_variables is not None:
             variables.update(extra_variables)
 
-        kwargs: dict[str, Any] = {
-            "padding_mask": padding_mask,
-            "deterministic": deterministic,
-        }
+        kwargs.update(padding_mask=padding_mask, deterministic=deterministic)
         if dropout_key is not None:
             kwargs["rngs"] = {"dropout": dropout_key}
         if cache_max_len is not None:
@@ -395,9 +396,8 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
     ) -> jax.Array:
         """Autoregressive generation with KV cache.
 
-        Uses KV cache for O(n) generation instead of O(n²).
-        Step 1: Prefill — run full prompt, initialize cache.
-        Step 2: Decode — one token at a time via jax.lax.scan.
+        Fill the cache from the prompt, then decode one token at a time.
+        Collect rejected writes on device and warn once after the scan.
 
         Args:
             state: Training state with params and apply_fn
@@ -474,14 +474,12 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
 
             return jax.tree_util.tree_map(constrain_leaf, cache)
 
-        # Step 1: Prefill — initialize cache with full prompt. The cache is
-        # sized to ``num_tokens`` (prompt + generated) so attention layers
-        # don't allocate the full ``block_size`` they would otherwise reach
-        # for; ``cache_max_len`` flows through Module.__call__ → block →
-        # attention → _cached_kv. Models without that parameter get None.
+        # Cache slots include left padding. Model positions count only real tokens.
+        counts = jnp.cumsum(input_mask.astype(jnp.bool_), axis=1, dtype=jnp.int32)
+        prompt_lengths = counts[:, -1:]
         with (
             jax.sharding.use_abstract_mesh(self.mesh.abstract_mesh),
-            flax.linen.logical_axis_rules(self.model.sharding._tp),
+            flax.linen.logical_axis_rules(model_axis_rules(self.model.sharding)),
         ):
             (prefill_logits, _, _), cache = forward_fn(
                 state,
@@ -489,6 +487,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
                 (input, None, input_mask),
                 deterministic=True,
                 mutable=("cache",),
+                positions=jnp.maximum(counts - 1, 0),
                 cache_max_len=num_tokens,
             )
         cache = constrain_cache(cache)
@@ -516,41 +515,60 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
             out_buf: Any,
             key: Any,
         ) -> Any:
-            def decode_step(carry: Any, step: Any) -> tuple[Any, None]:
+            def decode_step(carry: Any, step: Any) -> tuple[Any, jax.Array | None]:
                 params = state.params
                 assert self.spec.topology is not None
                 if self.spec.topology.shard.fsdp:
                     # Keep gathered weights inside this decode iteration.
                     params, carry = jax.lax.optimization_barrier((params, carry))  # type: ignore[no-untyped-call]
-                cache_state, last_tok, out, offset, key = carry
+                cache_state, last_tok, out, key = carry
                 token_input = last_tok[:, None]  # (B, 1)
-                del step
 
                 with (
                     jax.sharding.use_abstract_mesh(self.mesh.abstract_mesh),
-                    flax.linen.logical_axis_rules(self.model.sharding._tp),
+                    flax.linen.logical_axis_rules(
+                        model_axis_rules(self.model.sharding)
+                    ),
                 ):
                     (logits, _, _), new_cache = forward_fn(
                         state,
                         params,
                         (token_input, None, None),  # type: ignore[arg-type]
                         deterministic=True,
-                        mutable=("cache",),
+                        mutable=("cache", "cache_overflow"),
                         extra_variables=cache_state,
+                        positions=prompt_lengths + step,
                         cache_max_len=num_tokens,
                     )
+                # A host callback in each layer interrupts GPU execution
+                # every token, even when the overflow branch never runs.
+                rejected = None
+                if "cache_overflow" in new_cache:
+                    new_cache, flags = flax.core.pop(new_cache, "cache_overflow")
+                    rejected = jax.tree.reduce(jnp.logical_or, flags)
                 new_cache = constrain_cache(new_cache)
 
                 next_logits = logits[:, -1, :]
                 next_token, key = sample_token(next_logits, key)
 
-                out = out.at[:, offset].set(next_token)
-                return (new_cache, next_token, out, offset + 1, key), None
+                out = out.at[:, T_in + 1 + step].set(next_token)
+                return (new_cache, next_token, out, key), rejected
 
-            carry = (cache, first_token, out_buf, T_in + 1, key)
-            (_, _, final_out, _, _), _ = jax.lax.scan(
+            carry = (cache, first_token, out_buf, key)
+            (_, _, final_out, _), rejections = jax.lax.scan(
                 decode_step, carry, jnp.arange(n_gen)
             )
+            if rejections is not None and can_log_cache_overflow():
+                jax.lax.cond(
+                    jnp.any(rejections),
+                    lambda: jax.debug.callback(
+                        lambda: logger.warning(
+                            "ATTENTION | KV cache overflow during generation. "
+                            "Discard the output and prefill a larger cache."
+                        )
+                    ),
+                    lambda: None,
+                )
             return final_out
 
         # Keep batch-shaped scan carry values batch-sharded. Replicating these

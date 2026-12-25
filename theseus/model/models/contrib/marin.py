@@ -11,6 +11,7 @@ from theseus.config import field, configure, patch
 from omegaconf import OmegaConf
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.unembed import unembed
 from theseus.model.block.llama import LlamaDecoderBlock
 from theseus.model.layers import RMSNorm
 
@@ -35,7 +36,7 @@ class Marin(Module):
     n_head: int = field("architecture/n_head", default=32)
     n_kv_head: int = field("architecture/n_kv_head", default=8)
     intermediate_size: int = field("architecture/intermediate_size", default=14336)
-    rope_theta: float = field("architecture/rope_theta", default=500000.0)
+    rope_theta: float = field("architecture/pos_embed/rope_theta", default=500000.0)
     rms_norm_eps: float = field("architecture/rms_norm_eps", default=1e-5)
     block_size: int = field("architecture/block_size", default=4096)
     vocab_size: int = field("architecture/vocab_size", default=128256)
@@ -99,32 +100,18 @@ class Marin(Module):
         x = self.drop(x, deterministic=deterministic)
         return x
 
-    def decode(
-        self,
-        x: jax.Array,
-        padding_mask: Optional[jax.Array] = None,
-        deterministic: bool = False,
-    ) -> jax.Array:
-        b, t, _ = x.shape
-        if padding_mask is None:
-            positions = jnp.arange(t)
-        else:
-            positions = jnp.maximum(jnp.cumsum(padding_mask, axis=-1) - 1, 0)
+    def decode(self, x: jax.Array, **kwargs: Any) -> jax.Array:
         for block in self.blocks:
-            x = block(
-                x,
-                padding_mask=padding_mask,
-                deterministic=deterministic,
-                positions=positions,
-            )
+            x = block(x, **kwargs)
         return x
 
-    def unembed(self, x: jax.Array) -> Any:
+    def unembed(
+        self, x: jax.Array, targets: jax.Array | None = None
+    ) -> tuple[jax.Array, jax.Array | None]:
         x = self.ln_f(x)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
-        logits = jnp.einsum("bth,vh->btv", x, head)
-        return logits
+        return unembed(x, head, targets)
 
     def loss(self, logits: jax.Array, targets: jax.Array) -> jax.Array:
         logits_f32 = logits.astype(jnp.float32)
@@ -145,6 +132,7 @@ class Marin(Module):
         targets: Optional[jax.Array] = None,
         padding_mask: Optional[jax.Array] = None,
         deterministic: bool = False,
+        **kwargs: Any,
     ) -> Tuple[Any, Optional[Any]]:
         b, t = idx.shape
         assert t <= self.block_size, (
@@ -152,10 +140,10 @@ class Marin(Module):
         )
 
         x = self.embed(idx, deterministic)
-        x = self.decode(x, padding_mask=padding_mask, deterministic=deterministic)
-        logits = self.unembed(x)
-        loss_val = self.loss(logits, targets) if targets is not None else None
-        return logits, loss_val
+        x = self.decode(
+            x, padding_mask=padding_mask, deterministic=deterministic, **kwargs
+        )
+        return self.unembed(x, targets)
 
     @classmethod
     def from_pretrained(
@@ -185,8 +173,16 @@ class Marin(Module):
         hf_model.to(device)
         hf_model.eval()
         cfg = hf_model.config
-
-        rope_theta = getattr(cfg, "rope_theta", 500000.0)
+        rope_scaling = dict(
+            getattr(cfg, "rope_parameters", None)
+            or getattr(cfg, "rope_scaling", None)
+            or {}
+        )
+        rope_theta = rope_scaling.pop(
+            "rope_theta", getattr(cfg, "rope_theta", 500000.0)
+        )
+        if "type" in rope_scaling and "rope_type" not in rope_scaling:
+            rope_scaling["rope_type"] = rope_scaling.pop("type")
 
         with patch() as th_cfg:
             new_arch = OmegaConf.create(
@@ -200,13 +196,16 @@ class Marin(Module):
                     "vocab_size": cfg.vocab_size,
                     "dropout": 0.0,
                     "attn_dropout": float(cfg.attention_dropout),
-                    "rope_theta": float(rope_theta),
+                    "pos_embed": {
+                        "rope_theta": float(rope_theta),
+                        "rope_scaling": rope_scaling or False,
+                        "partial_rotary_factor": 1.0,
+                    },
                     "rms_norm_eps": float(cfg.rms_norm_eps),
                     "bias": cfg.mlp_bias if hasattr(cfg, "mlp_bias") else False,
                     "attention_bias": cfg.attention_bias
                     if hasattr(cfg, "attention_bias")
                     else False,
-                    "partial_rotary_factor": 1.0,
                     "use_sliding_window": False,
                     "sliding_window": -1,
                     "dtype": {"param": param_dtype, "activation": activation_dtype},

@@ -24,7 +24,7 @@ def tiny_config(model, bidirectional):
     if model is Llama:
         cfg.architecture.n_kv_head = 2
         cfg.architecture.intermediate_size = 128
-        cfg.architecture.rope_theta = 10000.0
+        cfg.architecture.pos_embed.rope_theta = 10000.0
         cfg.architecture.bias = False
         cfg.architecture.attention_bias = False
     return cfg

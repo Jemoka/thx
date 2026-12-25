@@ -65,18 +65,4 @@ class MRotaryPosEncoding(RotaryPosEncoding):
         # t is (3, B, T): multimodal path.
         positions = (t + pos_offset).astype(self.inv_freq.dtype)
         freqs = positions[..., None] * self.inv_freq[None, None, None, :]
-        freqs = self._interleave_mrope(freqs)
-        emb = jnp.concatenate((freqs, freqs), axis=-1)
-        cos = jnp.cos(emb)[:, :, None, :]
-        sin = jnp.sin(emb)[:, :, None, :]
-
-        q_rot, q_pass = q[..., : self.rotary_dim], q[..., self.rotary_dim :]
-        k_rot, k_pass = k[..., : self.rotary_dim], k[..., self.rotary_dim :]
-        q_out_rot = (q_rot * cos) + (self.rotate_half(q_rot) * sin)
-        k_out_rot = (k_rot * cos) + (self.rotate_half(k_rot) * sin)
-        if self.rotary_dim < self.d_model:
-            q_out = jnp.concatenate([q_out_rot, q_pass], axis=-1)
-            k_out = jnp.concatenate([k_out_rot, k_pass], axis=-1)
-        else:
-            q_out, k_out = q_out_rot, k_out_rot
-        return q_out, k_out
+        return self.apply_rotary(q, k, self._interleave_mrope(freqs))

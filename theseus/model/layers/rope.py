@@ -56,17 +56,52 @@ class RotaryPosEncoding:
             inv_freq = (1 - mix) * inv_freq / factor + mix * inv_freq
         self.inv_freq = inv_freq
 
-    def rotate_half(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Pair features from opposite halves of the last axis.
+    def apply_rotary(
+        self, q: jnp.ndarray, k: jnp.ndarray, angles: jnp.ndarray
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """Rotate feature pairs in each query and key head.
+
+        ``self.rotary_dim`` sets how many features rotate per head.
+        Count from the start of each head.
+        Features beyond that count keep their values.
+
+        Picture the selected features in two equally long rows.
+        Fill the top row first, then the bottom row.
+        Pair each top value with the value directly below.
+
+        Rotate each pair (a, b) by its angle θ.
+
+            a' = a * cos(θ) - b * sin(θ)
+            b' = b * cos(θ) + a * sin(θ)
 
         Args:
-            x: Features to rotate, with even width.
+            q: Queries shaped [batch, tokens, query heads, features].
+            k: Keys shaped [batch, tokens, key heads, features].
+            angles: Angles in radians shaped [batch, tokens, self.rotary_dim // 2].
+                All heads share each token's angles.
 
         Returns:
-            Each pair rotated by 90 degrees.
+            Rotated queries and keys with their original shapes.
+
+        Example:
+            Start with four features [1, 2, 3, 4].
+            Pair 1 with 3 and 2 with 4.
+            Rotate the first pair 90 degrees counterclockwise.
+            Leave the second pair unchanged.
+            The result is [-3, 2, 1, 4].
         """
-        x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
-        return jnp.concatenate((-x2, x1), axis=-1)
+        cos = jnp.cos(angles)[:, :, None, :]
+        sin = jnp.sin(angles)[:, :, None, :]
+
+        def rotate(x: jnp.ndarray) -> jnp.ndarray:
+            # The gradient of split concatenates the halves. Independent slices
+            # would pad each gradient to full width and add them together.
+            a, b, tail = jnp.split(x, (self.rotary_dim // 2, self.rotary_dim), axis=-1)
+            return jnp.concatenate(
+                (a * cos - b * sin, b * cos + a * sin, tail), axis=-1
+            )
+
+        return rotate(q), rotate(k)
 
     def __call__(
         self,
@@ -105,25 +140,4 @@ class RotaryPosEncoding:
             positions[..., None].astype(self.inv_freq.dtype)
             * self.inv_freq[None, None, :]
         )
-        cos = jnp.cos(freqs)[:, :, None, :]
-        sin = jnp.sin(freqs)[:, :, None, :]
-        cos = jnp.concatenate((cos, cos), axis=-1)
-        sin = jnp.concatenate((sin, sin), axis=-1)
-
-        # Split rotary and pass-through
-        q_rot = q[..., : self.rotary_dim]
-        k_rot = k[..., : self.rotary_dim]
-
-        # Apply rotation
-        q_out_rot = (q_rot * cos) + (self.rotate_half(q_rot) * sin)
-        k_out_rot = (k_rot * cos) + (self.rotate_half(k_rot) * sin)
-
-        # Concatenate with pass-through if partial rotation
-        if self.rotary_dim < self.d_model:
-            q_out = jnp.concatenate([q_out_rot, q[..., self.rotary_dim :]], axis=-1)
-            k_out = jnp.concatenate([k_out_rot, k[..., self.rotary_dim :]], axis=-1)
-        else:
-            q_out = q_out_rot
-            k_out = k_out_rot
-
-        return q_out, k_out
+        return self.apply_rotary(q, k, freqs)

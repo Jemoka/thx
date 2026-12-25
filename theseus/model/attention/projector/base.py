@@ -135,14 +135,14 @@ class Projector(Module):
         """Build the packed query, key and value projection."""
         return cast(Module, configure(QKVProjectorDense))
 
-    def setup_output(self, axis: Axes = Axes.N_EMBD_OUT) -> nn.Dense:
+    def setup_output(self) -> nn.Dense:
         """Project the attended heads back to the embedding width."""
         return nn.Dense(
             self.n_embd,
             use_bias=self.bias,
             kernel_init=nn.with_logical_partitioning(
                 nn.initializers.normal(stddev=0.02 / math.sqrt(2 * self.n_layers)),
-                (axis.value, Axes.N_EMBD.value),
+                (Axes.N_ATTN.value, Axes.N_EMBD.value),
             ),
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,

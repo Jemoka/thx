@@ -66,7 +66,7 @@ class GroupedProjector(Projector):
         self.q_proj = self.setup_head_projection(self.query_projection_width)
         self.k_proj = self.setup_head_projection(self.kv_heads * self.head_dim)
         self.v_proj = self.setup_head_projection(self.kv_heads * self.head_dim)
-        self.o_proj = self.setup_output(Axes.N_ATTN)
+        self.o_proj = self.setup_output()
         if self.qk_head_norm:
             self.q_norm = configure(RMSNorm, ndim=self.head_dim, centered=True)
             self.k_norm = configure(RMSNorm, ndim=self.head_dim, centered=True)

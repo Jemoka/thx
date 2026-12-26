@@ -524,15 +524,15 @@ def test_triton_grid_uses_local_kv_size(chip, batch, grouped_axes, length, key_h
         for rows, heads in ((128, 48), (64, 48), (64, key_heads)):
             tiles = TileList(length, rows, 64, history=history, lookahead=0)
             backward = rows == 64
-            grid, axes = Triton._launch_grid(k, tiles, heads, modifier, backward=backward)
+            grid, axes = Triton.launch_grid(k, tiles, heads, modifier, backward=backward)
             assert tuple(grid[i] for i in axes) == (length // rows, batch, heads)
             expected = (0, 1, 2) if backward else grouped_axes
             assert axes == (expected if group_tiles else (2, 1, 0))
-            assert Triton._launch_grid(k, tiles, heads, None, backward=backward)[1] == (0, 1, 2)
+            assert Triton.launch_grid(k, tiles, heads, None, backward=backward)[1] == (0, 1, 2)
 
 
 @pytest.mark.parametrize("chip,window_backend", [
-    ("NVIDIA L40", "builtin"), ("NVIDIA GB10", "builtin"),
+    ("NVIDIA L40", "flex"), ("NVIDIA GB10", "builtin"),
     ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "flex"),
 ])
 def test_triton_modifier_choice(monkeypatch, chip, window_backend):
@@ -549,7 +549,7 @@ def test_triton_modifier_choice(monkeypatch, chip, window_backend):
     with jax.sharding.use_abstract_mesh(mesh):
         for mask in (Causal(), CausalWindow(window=129)):
             plain = Inputs.new(q, q, q, mask=mask)
-            assert dwim(plain) == "builtin"
+            assert dwim(plain) == window_backend
             assert dwim(plain, backend="flex") == "flex"
         window = Inputs.new(q, k, k, mask=CausalWindow(window=128))
         assert dwim(window) == window_backend
@@ -563,7 +563,7 @@ def test_triton_modifier_choice(monkeypatch, chip, window_backend):
         cfg.architecture.attention.kernel.flex.auto_triton_min_kv_pairs = 0
         cfg.architecture.attention.kernel.flex.auto_triton_min_kv_tokens = 0
         with configuration(cfg):
-            assert dwim(Inputs.new(q, k, k, mask=Causal())) == "builtin"
+            assert dwim(Inputs.new(q, k, k, mask=Causal())) == window_backend
             assert dwim(Inputs.new(q, k, k, modifier=modifier)) == "flex"
         monkeypatch.setenv("THESEUS_PURE_JAX", "1")
         assert dwim(window) == "builtin"

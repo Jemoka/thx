@@ -21,7 +21,10 @@ from ..base import ModifierInputs, QueryHeads
 from .base import FlexAttention
 from .mma import MMA
 from .modification import ModifierTile
-from .tiles import TileList
+from .tiles import TileList, pack_key_bits
+
+
+#### private functions ####
 
 
 def _attention_kernel(
@@ -47,6 +50,7 @@ def _attention_kernel(
     mma: type[MMA],
     grid_names: tuple[str, str, str],
 ) -> None:
+    """Compute one tile of attended queries using Mosaic's shared-memory buffers."""
     batch_axis, head_axis, tile_axis = grid_names
     batch = lax.axis_index(batch_axis)
     head = lax.axis_index(head_axis)
@@ -61,6 +65,7 @@ def _attention_kernel(
         modifier.fetch(buffers, batch, row, 0, query_ready)
 
     def fetch(index: jax.Array, slot: Any, *, load_keys: bool) -> None:
+        """Start copying a key or value tile into the requested buffer."""
         source, buffer, ready = (
             (k, keys, key_ready) if load_keys else (v, values, value_ready)
         )
@@ -76,23 +81,26 @@ def _attention_kernel(
             modifier.fetch(buffers, batch, start, slot, ready.at[slot])
 
     first_tile, end_tile = (
-        tiles.square_bounds(head, tile)
+        tiles.batch_bounds(batch, head, tile)
         if tiles.rows == tiles.columns
-        else tiles.bounds(head, row)
+        else tiles.batch_bounds(batch, head, tile, row)
     )
 
     @pl.when(first_tile < end_tile)
     def fetch_first() -> None:
+        """Load the first visible keys and values into the first buffer."""
         fetch(first_tile, 0, load_keys=True)
         fetch(first_tile, 0, load_keys=False)
 
     def score(slot: Any) -> jax.Array | None:
+        """Start the query-key product for a buffered key tile."""
         return mma.scores(query, gpu.transpose_ref(keys.at[slot], (1, 0)), mma_scratch)
 
     if mma.wait_scores is not None:
 
         @pl.when(first_tile + 1 < end_tile)
         def fetch_second_key() -> None:
+            """Preload the second key tile while the first one is being scored."""
             fetch(first_tile + 1, 1, load_keys=True)
 
     shape = (mma.ROWS, tiles.columns)
@@ -106,6 +114,7 @@ def _attention_kernel(
         masked: bool = True,
         prefetch: bool | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+        """Update the running softmax and weighted values for one key tile."""
         maximum, total, numerator = state
         index = tiles.tile_number(position)
         slot = (position - first_tile) & 1
@@ -116,6 +125,7 @@ def _attention_kernel(
 
             @pl.when(fetch_next)
             def prefetch_keys() -> None:
+                """Load the next keys into the other buffer."""
                 fetch(position + 1, 1 - slot, load_keys=True)
 
             gpu.barrier_wait(key_ready.at[slot])
@@ -128,12 +138,14 @@ def _attention_kernel(
 
             @pl.when(fetch_next)
             def score_next() -> None:
+                """Start scoring the next keys before normalizing this tile."""
                 gpu.barrier_wait(key_ready.at[1 - slot])
                 score(1 - slot)
 
         # The previous V product has finished reading the slot we now refill.
         @pl.when(fetch_next)
         def prefetch_values() -> None:
+            """Load the next values once their buffer is free."""
             fetch(position + 1, 1 - slot, load_keys=False)
 
         columns = j + index * tiles.columns
@@ -161,6 +173,7 @@ def _attention_kernel(
 
             @pl.when(position + 2 < end_tile)
             def prefetch_later_key() -> None:
+                """Reuse the current buffer for the keys two visits ahead."""
                 fetch(position + 2, slot, load_keys=True)
 
         maximum, total, scale, weights = softmax.update(
@@ -195,6 +208,7 @@ def _attention_kernel(
 
         @pl.when(first_tile < end_tile)
         def score_first() -> None:
+            """Start the first query-key product before entering the loop."""
             gpu.barrier_wait(key_ready.at[0])
             score(0)
 
@@ -224,6 +238,9 @@ def _attention_kernel(
     gpu.wait_smem_to_gmem(0)
 
 
+#### public functions ####
+
+
 def tiled_attention(
     q: jax.Array,
     k: jax.Array,
@@ -236,7 +253,11 @@ def tiled_attention(
     save_normalizer: bool = False,
     modification: ModifierInputs | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
-    """Stream key and value tiles through one query block.
+    """Compute attention with a Mosaic kernel that keeps one query tile in memory.
+
+    Each GPU thread block reads only the key and value tiles needed by
+    its queries. It updates the weighted sum as each tile arrives, so the
+    full attention matrix never needs to be stored.
 
     Args:
         q: Query heads shaped [batch, tokens, query heads, features].
@@ -265,7 +286,7 @@ def tiled_attention(
         modifier = ModifierTile(
             modification, query_heads.first if query_heads else None
         )
-    grid_names = FlexAttention._mosaic_grid_names()
+    grid_names = FlexAttention.mosaic_grid_names()
     kernel = gpu.kernel(
         partial(_attention_kernel, mask=mask, mma=mma, grid_names=grid_names),
         # Mosaic maps the last axis to CUDA x. Neighboring blocks for
@@ -296,13 +317,12 @@ def tiled_attention(
         ),
         compiler_params=gpu.CompilerParams(approx_math=True),
     )
-    key_bits = None
-    if padding_mask is not None:
-        flags = padding_mask.reshape(batch, length // 32, 32).astype(jnp.int32)
-        key_bits = jnp.sum(flags << jnp.arange(32), axis=-1, dtype=jnp.int32)
+    key_bits = None if padding_mask is None else pack_key_bits(padding_mask)
     tiles = TileList.new(
         mask, length, query_heads or heads, mma.ROWS, columns, pair_columns=True
     )
+    if padding_mask is not None and modifier is None:
+        tiles = tiles.padded(padding_mask, heads)
     return cast(
         tuple[jax.Array, jax.Array | None], kernel(q, k, v, key_bits, tiles, modifier)
     )

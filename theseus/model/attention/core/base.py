@@ -38,6 +38,7 @@ from theseus.model.module import Module
 from ..backend import (
     BaseAttentionBackend,
     Builtin,
+    FA4,
     FlexAttention,
     JaxHopper,
     JaxTPU,
@@ -53,8 +54,18 @@ from ..projector.base import Projections
 MeshAxes = str | tuple[str, ...] | None
 
 
+#### public classes ####
+
+
 class Core(Module):
-    """Run scaled dot-product attention on complete sequences of projected heads."""
+    """Run attention on projected heads, dividing examples and heads across devices.
+
+    Each device sees complete token sequences. Subclasses can transform
+    the projected heads before attention or change the attended values
+    before the layer combines the heads.
+    """
+
+    #### public methods ####
 
     @classmethod
     def components(cls) -> list[type[Any]]:
@@ -63,7 +74,15 @@ class Core(Module):
         Returns:
             The reference backend, the built-in backend and accelerator backends.
         """
-        return [BaseAttentionBackend, Builtin, JaxTPU, JaxHopper, FlexAttention, Tlex]
+        return [
+            BaseAttentionBackend,
+            Builtin,
+            JaxTPU,
+            JaxHopper,
+            FA4,
+            FlexAttention,
+            Tlex,
+        ]
 
     def __call__(
         self,
@@ -111,8 +130,6 @@ class Core(Module):
         y = self.attend(inputs, backend)
         return self.postprocess_attn(y, heads), None
 
-    # ---- Before and after attention ------------------------------------
-
     @nowrap
     def preprocess_qkv(self, heads: Projections, **kwargs: Any) -> Projections:
         """Change projections before attention.
@@ -139,8 +156,6 @@ class Core(Module):
         """
         return y
 
-    # ---- Attention across devices -------------------------------------
-
     @nowrap
     def attend(
         self, inputs: Inputs, backend: str | BaseAttentionBackend = "auto"
@@ -148,7 +163,10 @@ class Core(Module):
         """Divide examples and heads across devices before calling dwim.
 
         Each device reads complete sequences. A key head can serve
-        multiple devices. An outer shard_map may already split some axes.
+        multiple devices. An outer shard_map may already split heads
+        across hosts. Core can divide the remaining heads among devices
+        on each host. Two hosts with four devices each can split the
+        head dimension eight ways.
 
         Args:
             inputs: Projected arrays and masks built by Inputs.new.
@@ -189,6 +207,7 @@ class Core(Module):
         total_query_heads = query_heads * outer_devices
 
         def query_head_range(first: jax.Array | None = None) -> QueryHeads:
+            """Include head offsets from any enclosing device map."""
             # axis_index flattens a tuple in PartitionSpec order. An outer
             # map has already given us a contiguous range of query heads.
             if outer_head_axes is not None:
@@ -252,6 +271,7 @@ class Core(Module):
             table: jax.Array | None,
             modification: ModifierInputs | None,
         ) -> jax.Array:
+            """Run the selected kernel on the examples and heads this device owns."""
             first = None
             if head_devices > 1:
                 first = jax.lax.axis_index(head_axes) * q.shape[2]
@@ -275,17 +295,13 @@ class Core(Module):
             offset, q, k, v, inputs.padding_mask, table, modification
         )
 
-    # ---- Logical axes and the devices sharing them ----------------------
+    #### private methods ####
 
     @staticmethod
     def _already_mapped_and_remaining_mesh_axes(
         axes: MeshAxes, mesh: AbstractMesh
     ) -> tuple[MeshAxes, MeshAxes]:
-        """Return the axes split by an outer shard_map and those Core can still split.
-
-        For example, a caller may split heads across hosts and leave
-        Core to split those heads again across the devices on each host.
-        """
+        """Separate the axes already split by an outer map from those Core can split."""
         if axes is None or not mesh.manual_axes:
             return None, axes
         if isinstance(axes, str):
@@ -298,12 +314,7 @@ class Core(Module):
     def _device_count_sharing_one_logical_axis(
         axes: MeshAxes, mesh: AbstractMesh
     ) -> int:
-        """Count the devices dividing the batch or the query heads.
-
-        A logical axis can span several mesh axes. Splitting heads
-        across two hosts with four devices each divides them eight ways.
-        With no assigned mesh axis, each device sees the full dimension.
-        """
+        """Count the devices sharing a dimension across all its assigned mesh axes."""
         if axes is None:
             return 1
         names = (axes,) if isinstance(axes, str) else axes

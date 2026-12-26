@@ -11,7 +11,7 @@ Doc paths strip the top-level `theseus` prefix so that e.g.
 full dotted module name so imports resolve correctly.
 
 Skipped:
-  - __pycache__ directories
+  - __pycache__ and vendor directories
   - files/directories whose name starts with _ (except __init__.py)
 """
 
@@ -29,8 +29,20 @@ OUTPUT.mkdir(parents=True)
 nav: dict[str | None, Any] = {}
 
 
+#### public functions ####
+
+
 def build_nav(tree: dict[str | None, Any], depth: int = 0) -> Iterator[str]:
-    """Render package indexes and their children as literate navigation."""
+    """Write the nested list of links for the Python reference sidebar.
+
+    Args:
+        tree: Mapping from module names to their children. The None key
+            holds the path to the current module's page, when present.
+        depth: Number of enclosing packages, used to indent each link.
+
+    Yields:
+        One Markdown list item per module or package, in sidebar order.
+    """
     for name, node in tree.items():
         target = node.get(None)
         label = f"[{name}]({target})" if target else name
@@ -38,6 +50,9 @@ def build_nav(tree: dict[str | None, Any], depth: int = 0) -> Iterator[str]:
         yield from build_nav(
             {k: v for k, v in node.items() if k is not None}, depth + 1
         )
+
+
+#### generate the module pages ####
 
 
 for path in sorted(ROOT.rglob("*.py")):
@@ -49,6 +64,10 @@ for path in sorted(ROOT.rglob("*.py")):
 
     # Doc path parts: strip the leading 'theseus' component
     doc_parts = path.relative_to(ROOT).with_suffix("").parts
+
+    # Third-party kernels have their own documentation and optional dependencies.
+    if "vendor" in doc_parts[:-1]:
+        continue
 
     # Skip private modules but keep __init__
     if any(p.startswith("_") and p != "__init__" for p in doc_parts):

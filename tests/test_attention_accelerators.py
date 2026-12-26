@@ -9,7 +9,7 @@ import pytest
 
 from theseus.model.attention import dwim
 from theseus.model.attention.backend import (
-    BaseAttentionBackend, Builtin, FlexAttention, JaxTPU, JaxHopper, Tlex,
+    BaseAttentionBackend, Builtin, FA4, FlexAttention, JaxTPU, JaxHopper, Tlex,
 )
 from theseus.model.attention.backend.base import Inputs
 from theseus.model.attention.mask import Causal, CausalWindow, Mask
@@ -73,6 +73,7 @@ def test_dispatch(monkeypatch, backend, kind, platform):
     (JaxHopper, "NVIDIA H100", "gpu"),
     (JaxTPU, "TPU v4", "tpu"),
     (Tlex, "TPU v6 lite", "tpu"),
+    (FA4, "NVIDIA L40", "gpu"),
     (FlexAttention, "NVIDIA L40", "gpu"),
 ])
 def test_instance_rejects_decode(backend, kind, platform):
@@ -91,6 +92,8 @@ def test_supports_uses_only_metadata():
     def check(x, pad):
         inputs = Inputs.new(x, x, x, mask=Causal(), padding_mask=pad)
         assert FlexAttention.supports(inputs) is True
+        assert FA4.supports(inputs) is False
+        assert FA4.supports(inputs._replace(padding_mask=None)) is True
         assert JaxTPU.supports(inputs) is True
         assert Tlex.supports(inputs) is True
         assert JaxHopper.supports(inputs) is False
@@ -420,7 +423,7 @@ def test_auto_splash_head_widths(monkeypatch, kind, mask, backend):
     monkeypatch.delenv("THESEUS_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
     warning = Mock()
-    monkeypatch.setattr(BaseAttentionBackend, "warn_fallback", warning)
+    monkeypatch.setattr(BaseAttentionBackend, "log_fallback", warning)
     monkeypatch.setattr(BaseAttentionBackend, "compute", lambda self, inputs: "reference")
     monkeypatch.setattr(
         jax.nn, "dot_product_attention", lambda q, k, v, **kwargs: jnp.zeros_like(q)

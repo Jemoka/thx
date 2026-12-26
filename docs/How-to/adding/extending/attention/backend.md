@@ -59,7 +59,7 @@ class CpuXla(Builtin):
 ```
 
 Call `self.log_selection(name)` when the kernel runs.
-Call `self.warn_fallback(name, reason)` before switching implementations.
+Call `self.log_fallback(name, reason)` before switching implementations.
 `inputs.visibility()` combines the mask, padding, and cache offset.
 Its axes are `[batch, heads, queries, keys]`.
 A query with no readable key must return zeros.

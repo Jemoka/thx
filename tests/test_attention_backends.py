@@ -10,7 +10,7 @@ import pytest
 from theseus.base.chip import SUPPORTED_CHIPS
 from theseus.config import build, configuration, configure
 from theseus.model.attention import dwim
-from theseus.model.attention.backend import Builtin, BaseAttentionBackend, FlexAttention
+from theseus.model.attention.backend import Builtin, BaseAttentionBackend, FA4, FlexAttention
 from theseus.model.attention.backend.base import Inputs
 from theseus.model.attention.mask import Causal, CausalWindow, Mask
 from theseus.model.attention.modifier import ALiBi
@@ -120,10 +120,10 @@ def attention_log(monkeypatch):
     log = Mock()
     monkeypatch.setattr("theseus.model.attention.backend.base.logger", log)
     BaseAttentionBackend.log_selection.cache_clear()
-    BaseAttentionBackend.warn_fallback.cache_clear()
+    BaseAttentionBackend.log_fallback.cache_clear()
     yield log
     BaseAttentionBackend.log_selection.cache_clear()
-    BaseAttentionBackend.warn_fallback.cache_clear()
+    BaseAttentionBackend.log_fallback.cache_clear()
 
 
 def test_cudnn_eligibility(monkeypatch, attention_log):
@@ -182,18 +182,17 @@ def test_cudnn_eligibility(monkeypatch, attention_log):
         assert selected(op._replace(mask=CausalWindow(window=3))) == "cudnn"
 
 
-@pytest.mark.parametrize("kind,causal_backend", [
-    ("H100", "flex"), ("H200", "flex"), ("GH200", "flex"),
-    ("B100", "cudnn"), ("B200", "cudnn"),
-])
-def test_flex_with_standard_masks(monkeypatch, attention_log, kind, causal_backend):
-    """Use cuDNN for plain full attention and Blackwell's plain causal case."""
+@pytest.mark.parametrize("kind", ["H100", "H200", "GH200", "B100", "B200", "B300"])
+def test_flex_with_standard_masks(monkeypatch, attention_log, kind):
+    """Use Flex for aligned full and causal attention even without the CuTe wheel."""
     target = jax.sharding.AbstractDevice(f"NVIDIA {kind}", None, "gpu")
     mesh = jax.sharding.AbstractMesh((1,), ("batch",), abstract_device=target)
     monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
     monkeypatch.delenv("THESEUS_ATTN_BACKEND", raising=False)
-    monkeypatch.setattr("theseus.model.attention.backend.flex.base.flex_attention",
-                        lambda *args: "flex")
+    monkeypatch.setattr("theseus.model.attention.backend.fa4.forward.flash_forward",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr("theseus.model.attention.backend.flex.pipeline.tiled_attention",
+                        lambda *args, **kwargs: (jnp.int32(1), None))
     monkeypatch.setattr(jax.nn, "dot_product_attention", lambda *a, **kw: kw["implementation"])
     x = jnp.ones((1, 128, 2, 64), jnp.bfloat16)
     cfg = build(ALiBi)
@@ -203,13 +202,13 @@ def test_flex_with_standard_masks(monkeypatch, attention_log, kind, causal_backe
         short = x[:, :64]
         assert dwim(Inputs.new(short, short, short)) == "cudnn"
         attention_log.warning.assert_not_called()
-        assert dwim(Inputs.new(x, x, x)) == "cudnn"
-        assert dwim(Inputs.new(x, x, x, mask=Causal())) == causal_backend
+        assert dwim(Inputs.new(x, x, x)) == 1
+        assert dwim(Inputs.new(x, x, x, mask=Causal())) == 1
         attention_log.warning.assert_not_called()
         for mask in (Mask(), Causal()):
             modified = Inputs.new(x, x, x, mask=mask, modifier=alibi)
-            assert dwim(modified) == "flex"
-            assert dwim(Inputs.new(x, x, x, mask=mask), backend="flex") == "flex"
+            assert dwim(modified) == 1
+            assert dwim(Inputs.new(x, x, x, mask=mask), backend="flex") == 1
         attention_log.info.assert_called_with("ATTENTION | selected backend {}", "flex")
         assert dwim(Inputs.new(x, x, x), backend="cudnn") == "cudnn"
         attention_log.warning.assert_not_called()
@@ -218,7 +217,98 @@ def test_flex_with_standard_masks(monkeypatch, attention_log, kind, causal_backe
         assert "64" in attention_log.warning.call_args.args[-1]
 
 
-@pytest.mark.parametrize("kind", ["L40", "L40S", "RTX 6000 Ada Generation", "GB10"])
+@pytest.mark.parametrize("kind,expected", [
+    ("L40", "auto"), ("H100", "auto"), ("B100", "auto"), ("B200", "auto"),
+    ("B300", "auto"), ("A100-SXM4-80GB", "builtin"), ("RTX PRO 6000 Blackwell", "auto"),
+])
+@pytest.mark.parametrize("width", [64, 128])
+def test_fa4_dispatch(monkeypatch, kind, width, expected):
+    """Check aligned inputs, explicit FlashAttention and the pure JAX override."""
+    target = jax.sharding.AbstractDevice(f"NVIDIA {kind}", None, "gpu")
+    mesh = jax.sharding.AbstractMesh((1,), ("batch",), abstract_device=target)
+    monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
+    monkeypatch.delenv("THESEUS_ATTN_BACKEND", raising=False)
+    monkeypatch.setattr(Builtin, "compute", lambda self, inputs: "builtin")
+    monkeypatch.setattr(FA4, "compute", lambda self, inputs: "fa4")
+    monkeypatch.setattr(FlexAttention, "compute", lambda self, inputs: "auto" if self.forward == "auto" else "override")
+    q = jnp.ones((1, 2048, 4, width), jnp.bfloat16)
+    k = q[:, :, :1]
+    with jax.sharding.use_abstract_mesh(mesh):
+        inputs = Inputs.new(q, k, k, mask=Mask())
+        for mask in (Mask(), Causal(), CausalWindow(window=512)):
+            assert dwim(inputs._replace(mask=mask)) == expected
+            assert dwim(Inputs.new(q[:, :-128], k[:, :-128], k[:, :-128], mask=mask)) == expected
+        assert dwim(inputs, backend="fa4") == "fa4"
+        assert dwim(inputs, backend=FA4()) == "fa4"
+        assert FA4()(q, k, k) == "fa4"
+        monkeypatch.setenv("THESEUS_ATTN_BACKEND", "fa4")
+        assert dwim(inputs) == "fa4"
+        assert dwim(inputs, backend="flex") == "auto"
+        monkeypatch.setenv("THESEUS_PURE_JAX", "1")
+        assert dwim(inputs, backend="fa4") == "builtin"
+
+
+def test_fa4_supports_only_unmodified_native_masks(monkeypatch, attention_log):
+    """Reject unsupported instances and keep the normal named fallback."""
+    from theseus.model.attention.core import Core
+
+    assert FA4 in Core.components()
+    target = jax.sharding.AbstractDevice("NVIDIA H100", None, "gpu")
+    mesh = jax.sharding.AbstractMesh((1,), ("batch",), abstract_device=target)
+    monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
+    monkeypatch.setattr(Builtin, "compute", lambda self, inputs: "builtin")
+    q = jnp.zeros((1, 256, 4, 64), jnp.bfloat16)
+    k = q[:, :, :1]
+    x = q.astype(jnp.float32)
+    op = Inputs.new(q, k, k, mask=Causal())
+    for mask in (Mask(), Causal(), CausalWindow(window=32)):
+        assert FA4.supports(op._replace(mask=mask))
+    cases = [
+        Inputs.new(x, x, x),
+        Inputs.new(q, k, k[..., :32]),
+        Inputs.new(q[..., :32], k[..., :32], k[..., :32]),
+        Inputs.new(q[:, :64], k[:, :64], k[:, :64]),
+        Inputs.new(q[:, :128], k, k),
+        Inputs.new(q, k, k, modifier=ALiBi(n_head=4)),
+        op._replace(offset=jnp.array(0)),
+        op._replace(mask=Alternating()),
+        op._replace(mask=jnp.ones((1, 1, 256, 256), bool)),
+        op._replace(padding_mask=jnp.ones((1, 256), bool)),
+    ]
+    with jax.sharding.use_abstract_mesh(mesh):
+        for inputs in cases:
+            assert not FA4.supports(inputs)
+            with pytest.raises(ValueError, match="FA4 does not support"):
+                dwim(inputs, backend=FA4())
+            assert dwim(inputs, backend="fa4") == "builtin"
+    attention_log.warning.assert_called()
+
+
+@pytest.mark.parametrize("kind,width,mask,threshold", [
+    ("L40", 128, Mask(), 4096), ("L40", 64, Mask(), 12288),
+    ("L40", 128, Causal(), 10240), ("L40", 64, Causal(), 16384),
+    ("RTX PRO 6000 Blackwell", 128, Mask(), 16384),
+])
+def test_long_attention_dispatch(monkeypatch, kind, width, mask, threshold):
+    """Only plain built-in masks switch to cuDNN at the measured length."""
+    target = jax.sharding.AbstractDevice(f"NVIDIA {kind}", None, "gpu")
+    mesh = jax.sharding.AbstractMesh((1,), ("batch",), abstract_device=target)
+    monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
+    monkeypatch.delenv("THESEUS_ATTN_BACKEND", raising=False)
+    monkeypatch.setattr(Builtin, "compute", lambda self, inputs: "builtin")
+    monkeypatch.setattr(FlexAttention, "compute", lambda self, inputs: "flex")
+    with jax.sharding.use_abstract_mesh(mesh):
+        for length, expected in ((threshold - 128, "flex"), (threshold, "builtin")):
+            q = jax.ShapeDtypeStruct((1, length, 16, width), jnp.bfloat16)
+            inputs = Inputs.new(q, q, q, mask=mask)
+            assert dwim(inputs) == expected
+            assert dwim(inputs, backend="flex") == "flex"
+            assert dwim(inputs._replace(padding_mask=jnp.ones((1, length), bool))) == "flex"
+            assert dwim(inputs._replace(mask=Alternating())) == "flex"
+            assert dwim(inputs._replace(mask=CausalWindow(window=1024))) == "flex"
+
+
+@pytest.mark.parametrize("kind", ["L40", "L40S", "RTX 6000 Ada Generation", "RTX PRO 6000 Blackwell", "GB10"])
 @pytest.mark.parametrize("width,threshold", [(64, 2048), (128, 4096)])
 def test_padded_causal_dispatch(monkeypatch, kind, width, threshold):
     """Select once from local shapes, even when every padding flag is true."""
@@ -236,13 +326,15 @@ def test_padded_causal_dispatch(monkeypatch, kind, width, threshold):
         padded = Inputs.new(q, k, k, mask=Causal(), padding_mask=pad)
         assert dwim(padded) == expected
         assert dwim(padded, backend="cudnn") == "builtin"
-        assert dwim(Inputs.new(q, k, k, mask=Causal())) == "builtin"
-        for mask in (Mask(), Alternating(), CausalWindow(window=128)):
-            assert dwim(Inputs.new(q, k, k, mask=mask, padding_mask=pad)) == "builtin"
+        assert dwim(Inputs.new(q, k, k, mask=Causal())) == expected
+        assert dwim(Inputs.new(q, k, k, mask=Mask(), padding_mask=pad)) == expected
+        for mask in (Alternating(), CausalWindow(window=128)):
+            assert dwim(Inputs.new(q, k, k, mask=mask, padding_mask=pad)) == expected
+            assert dwim(Inputs.new(q, k, k, mask=mask)) == expected
         short = q[:, :-128]
         shared = k[:, :-128]
         flags = pad[:, :-128]
-        assert dwim(Inputs.new(short, shared, shared, mask=Causal(), padding_mask=flags)) == "builtin"
+        assert dwim(Inputs.new(short, shared, shared, mask=Causal(), padding_mask=flags)) == expected
         assert dwim(Inputs.new(short, short, short, mask=Causal(), padding_mask=flags)) == expected
         monkeypatch.setenv("THESEUS_PURE_JAX", "1")
         assert dwim(padded) == "builtin"
@@ -256,7 +348,7 @@ def test_padded_causal_dispatch(monkeypatch, kind, width, threshold):
     ("V100", "xla"), ("T4", "xla"),
 ])
 def test_builtin_gpu_selection(monkeypatch, kind, expected):
-    """Check GPUs where auto uses Builtin, including Blackwell chips without TCGen05."""
+    """Check Builtin on each GPU and automatic fallback for a partial tile."""
     target = jax.sharding.AbstractDevice(f"NVIDIA {kind}", None, "gpu")
     mesh = jax.sharding.AbstractMesh((1,), ("batch",), abstract_device=target)
     monkeypatch.delenv("THESEUS_ATTN_BACKEND", raising=False)
@@ -265,7 +357,7 @@ def test_builtin_gpu_selection(monkeypatch, kind, expected):
     x = jnp.ones((1, 128, 2, 64), jnp.bfloat16)
     with jax.sharding.use_abstract_mesh(mesh):
         for mask in (Mask(), Causal()):
-            dwim(Inputs.new(x, x, x, mask=mask))
+            dwim(Inputs.new(x, x, x, mask=mask), backend="builtin")
             assert dpa.call_args.kwargs["implementation"] == expected
         # A partial tile goes through Builtin even on GPUs that support Flex.
         short = x[:, :64]

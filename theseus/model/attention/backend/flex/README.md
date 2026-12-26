@@ -231,8 +231,10 @@ One GPU, six sequences, BF16, forward and backward together.
 
 #### Causal attention up to 32K tokens on one H100 NVL
 
-Flex used less memory at every length we tested. It was faster at 1,024 tokens.
-cuDNN was faster at every tested length from 4,096 tokens onward.
+The tables here show the original Flex (Mosaic) kernel. The default is
+now Flex (FA). At 8,192 tokens it took 2.272 ms and 193.5 MiB, compared
+with 3.197 ms and 129.0 MiB for Mosaic. See [`dwim.py`](../../dwim.py)
+for the current timings, memory and backend choices.
 
 One BF16 sequence, 16 heads, 128 features per head. No padding or dropout.
 We timed forward and backward together, starting from Q, K and V.

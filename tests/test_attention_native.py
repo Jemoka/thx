@@ -54,6 +54,8 @@ def test_native_forward_and_gradients(backend, chips, dtype, mask, marker, width
 
     if backend == "builtin" and isinstance(mask, CausalWindow):
         padding = padding.at[0, 100:210].set(False)
+    if backend == "flex":
+        backend = FlexAttention(forward="native")
 
     def run(name):
         def forward(q, k, v):

@@ -1,3 +1,5 @@
+# Preserve the reproducible upstream source snapshot.
+exclude: ^theseus/model/attention/backend/fa4/vendor/
 repos:
   # Lint and format Python code
   - repo: https://github.com/astral-sh/ruff-pre-commit

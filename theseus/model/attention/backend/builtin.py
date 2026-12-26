@@ -86,7 +86,7 @@ class Builtin(BaseAttentionBackend):
             reason = "cuDNN windows require at least two keys and no score modifier"
         elif length % 2:
             # JAX 0.10.2 rejects odd lengths even without an attention bias.
-            self.warn_fallback(
+            self.log_fallback(
                 "cuDNN",
                 f"backward requires an even sequence length, got {length}",
                 "XLA",
@@ -96,7 +96,7 @@ class Builtin(BaseAttentionBackend):
             return "cudnn"
 
         if self.preferred_implementation == "cudnn":
-            self.warn_fallback("cuDNN", reason, "XLA")
+            self.log_fallback("cuDNN", reason, "XLA")
         return "xla"
 
     def compute(self, inputs: Inputs) -> jax.Array:
@@ -109,7 +109,7 @@ class Builtin(BaseAttentionBackend):
             Values shaped [batch, queries, query heads, value width].
         """
         if inputs.v.shape[-1] != inputs.q.shape[-1]:
-            self.warn_fallback(
+            self.log_fallback(
                 self.preferred_implementation or "builtin",
                 "the query and value head widths differ",
                 "reference",
@@ -118,7 +118,7 @@ class Builtin(BaseAttentionBackend):
         modification = inputs.modification
         if modification is not None and type(modification.module) is not ALiBi:
             if self.preferred_implementation == "cudnn":
-                self.warn_fallback(
+                self.log_fallback(
                     "cuDNN", "only ALiBi has a cuDNN bias lowering", "XLA"
                 )
             self.log_selection("xla")

@@ -25,11 +25,26 @@ class FetchWith(Enum):
 class Modifier(Module):
     """Change one scaled QK score before masking and softmax.
 
-    Set FETCH_WITH when the caller supplies a tree of [batch, tokens]
-    arrays. Each score receives the entry for its query or its key.
-    Declare floating-point weights in setup(). Each tile reads the same
-    weights. Keep __call__ deterministic and free of state updates. It
-    receives no RNGs and cannot save changes to Flax collections.
+    Set `FETCH_WITH` to tell the kernel whether to index each
+    `[batch, tokens]` array in `modifications` by query or by key.
+    The kernel can then load the data alongside the corresponding
+    queries or keys and reuse it across scores.
+
+    For example, suppose you pass `modifications=data` to attention
+    and your modifier returns `scores * modifications`. For query i
+    and key j in batch item b, `FetchWith.QUERY` scales the score by
+    `data[b, i]` and `FetchWith.KEYVALUE` scales it by `data[b, j]`.
+    Both use the same input array.
+
+    Declare floating-point weights in `setup()`. The backward pass
+    recomputes scores, so `__call__` must give the same result for
+    the same inputs. It cannot draw random numbers from Flax or update
+    Flax collections.
+
+    Attributes:
+        FETCH_WITH: Use `FetchWith.QUERY` for one value per query or
+            `FetchWith.KEYVALUE` for one value per key. Leave this as
+            None when the modifier needs no per-token data.
     """
 
     FETCH_WITH: ClassVar[FetchWith | None] = None
@@ -61,7 +76,9 @@ class Modifier(Module):
             i: Query indices, starting at zero and counting padding.
             j: Key indices, starting at zero and counting padding.
             head: Global query head indices, starting at zero.
-            modifications: Per-token arrays selected by FETCH_WITH.
+            modifications: Token values for the current scores. A query's
+                value is shared across its keys. A key's value is shared
+                across the queries that attend to it.
 
         Returns:
             Scores that broadcast to the original shape. By default,

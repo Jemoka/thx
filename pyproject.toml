@@ -50,11 +50,13 @@ huggingface = [
     "accelerate>=1.13.0",
 ]
 cuda13 = [
+    "nvidia-cutlass-dsl[cu13]==4.9.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "jax[cuda13]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 cuda12 = [
+    "nvidia-cutlass-dsl==4.9.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "jax[cuda12]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
@@ -130,11 +132,13 @@ huggingface = [
     "accelerate>=1.13.0",
 ]
 cuda13 = [
+    "nvidia-cutlass-dsl[cu13]==4.9.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "jax[cuda13]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
 ]
 cuda12 = [
+    "nvidia-cutlass-dsl==4.9.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "jax[cuda12]>=0.10.0",
     "torch>=2.9.1",
     "torchax>=0.0.11",
@@ -220,6 +224,7 @@ url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.ruff]
+extend-exclude = ["theseus/model/attention/backend/fa4/vendor"]
 line-length = 88
 indent-width = 4
 target-version = "py312"
@@ -249,12 +254,17 @@ exclude = ["tests", "examples"]
 module = "huggingface_hub.*"
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = "theseus.model.attention.backend.fa4.vendor.*"
+follow_imports = "skip"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["theseus*"]
 exclude = []
 
 [tool.setuptools.package-data]
+"theseus.model.attention.backend.fa4.vendor" = ["LICENSE.*", "AUTHORS.*", "VENDOR.md"]
 "theseus.cli.interface" = ["*.css", "*.js"]
 "theseus.execute" = ["bootstrap.sh"]
 "theseus.training" = ["profiler.html"]

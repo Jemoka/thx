@@ -30,11 +30,20 @@ if TYPE_CHECKING:
     from .base import ModifierVJP
 
 
+#### public classes ####
+
+
 @dataclass(frozen=True)
 class Mosaic:
-    """Use the chip's tensor cores for both gradient kernels."""
+    """Compute attention gradients in two passes over the visible tiles.
+
+    Attributes:
+        mma: Matrix operations that use the current GPU's tensor cores.
+    """
 
     mma: type[MMA]
+
+    #### public methods ####
 
     def compute(
         self,
@@ -50,7 +59,11 @@ class Mosaic:
         query_heads: QueryHeads,
         modifier: "ModifierVJP | None" = None,
     ) -> Gradients:
-        """Compute dQ and save its row statistics for the dK and dV kernel.
+        """Compute query gradients, then key and value gradients.
+
+        The first pass keeps queries fixed and visits the keys they can
+        read. It saves the softmax correction for each query. The second
+        pass holds keys fixed and visits the queries that used them.
 
         Args:
             q: Query heads shaped [batch, tokens, query heads, features].
@@ -83,11 +96,13 @@ class Mosaic:
         )
         gradients = []
         modifier_gradients = []
-        grid_names = FlexAttention._mosaic_grid_names()
+        grid_names = FlexAttention.mosaic_grid_names()
         for transpose, outputs in ((False, (q,)), (True, (k, v))):
             tiles = TileList.new(
                 mask, length, query_heads, size, size, transpose=transpose
             )
+            if padding_mask is not None and modifier is None:
+                tiles = tiles.padded(padding_mask, nheads, transpose=transpose)
             arrivals = (3 if transpose else 4, 2 + int(pad is not None))
             inputs = partials = sums = None
             modifier_tile = None
@@ -144,6 +159,8 @@ class Mosaic:
             )
         return gradients[0], gradients[1], gradients[2]
 
+    #### private methods ####
+
     @staticmethod
     def _gradient_kernel(
         q: Any,
@@ -172,6 +189,7 @@ class Mosaic:
         transpose: bool,
         grid_names: tuple[str, str, str],
     ) -> None:
+        """Accumulate a query or key-value gradient tile in Mosaic's buffers."""
         # In dQ, hold Q and dY fixed and stream K and V. In dK/dV hold K and V
         # fixed and compute K @ Q.T and V @ dY.T to avoid transposing registers.
         batch_axis, head_axis, tile_axis = grid_names
@@ -194,6 +212,7 @@ class Mosaic:
             is_query: bool,
             slot: Any,
         ) -> None:
+            """Copy one pair of tiles and their row data into shared memory."""
             region = pl.ds(offset, size)
             for src, dst in zip(pair, buffers):
                 gpu.copy_gmem_to_smem(
@@ -248,6 +267,7 @@ class Mosaic:
             gpu.barrier_wait(loaded)
 
         def broadcast_vector(buffer: Any, axis: int) -> jax.Array:
+            """Expand row or column data to the shape of a score tile."""
             # dK/dV reverse the axes. Keep the statistics on the query axis
             # and the padding flags on the key axis in either orientation.
             values = gpu.load(buffer, (), layout=mma.LAYOUT.reduce(1 - axis))
@@ -255,11 +275,13 @@ class Mosaic:
             return cast(jax.Array, gpu.layout_cast(expanded, mma.LAYOUT))
 
         def accumulate_head(head: jax.Array, gradients: Any) -> Any:
-            start, stop = tiles.square_bounds(head, tile)
+            """Add the contributions of one query head to the gradient tile."""
+            start, stop = tiles.batch_bounds(batch, head, tile)
             src_head = head if transpose else head // group_size
 
             @pl.when(start < stop)
             def first_tile() -> None:
+                """Load the first visible tile when this row has any visits."""
                 fetch(
                     rhs,
                     stream,
@@ -298,11 +320,13 @@ class Mosaic:
                 masked: bool = True,
                 prefetch: bool | None = None,
             ) -> Any:
+                """Add one tile's attention and score modifier gradients."""
                 column = tiles.tile_number(position) * size
                 slot = (position - start) & 1
 
                 @pl.when(position + 1 < stop if prefetch is None else prefetch)
                 def fetch_next() -> None:
+                    """Fetch the next visible tile into the alternate buffer."""
                     upcoming = tiles.tile_number(position + 1) * size
                     fetch(
                         rhs,
@@ -351,6 +375,7 @@ class Mosaic:
                     )
 
                 def normalize(scores: jax.Array) -> tuple[jax.Array, Any]:
+                    """Recover probabilities and derivatives of the score modifier."""
                     logits, slope = modifier.derivatives(
                         modifier_inputs,
                         slot,

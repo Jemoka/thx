@@ -131,20 +131,22 @@ token. Backward reads the same flags without packing.
 What gets cached?
 
     mask, length, global head count, square size
-        -> _nonempty_tiles    up to 16 tables of nonempty squares
-        -> _for_heads         up to 32 plans by tile shape and direction
+        -> tile_counts       up to 16 tables of visible pair counts
+        -> for_all_heads     up to 32 plans by tile shape and direction
         -> TileList.new       attach the first local head for this shard
 
 For a custom mask, use squares of side gcd(64, rows, columns). Evaluate
 the mask in chunks targeting at most 4 MiB of booleans and reduce each
-square to one bit of information on device. Only the small table comes
-back to the host. Combine adjacent squares with any() for larger tiles.
+square to a count on device. Add counts for larger tiles. A tile can
+only bypass the mask if its count matches its area.
 Forward and both gradient passes can reuse that table.
 
 Both caches live in the tracing process. JAX embeds the resulting
 offsets and indices in the program. A shard adds its first global head
-to each local head number. Changing the batch's padding flags does not
-rebuild the lists or cache any keys, values or attention scores.
+to each local head number. Padding is an input to the compiled program.
+Without a score modifier, padded() removes wholly padded key tiles from
+the candidate lists on every call. A key tile that owns dK and dV can
+skip all query visits if every key is padding. No batch data is cached.
 """
 
 from dataclasses import dataclass, replace
@@ -159,6 +161,10 @@ import numpy as np
 
 from ...mask import Mask
 from ..base import QueryHeads
+from .padding import key_tile_counts, partition_tiles
+
+
+#### public classes ####
 
 
 @jax.tree_util.register_dataclass
@@ -170,6 +176,27 @@ class TileList:
     key and lookahead counts later keys. For other masks the offsets
     point into a flat list of tile numbers. A row with no readable keys
     has equal start and end offsets.
+
+    Attributes:
+        length: Tokens in one sequence.
+        rows: Tokens held fixed while visiting a row of tiles.
+        columns: Tokens fetched in each visit. Forward fetches keys.
+            The key and value gradient pass fetches queries.
+        history: Maximum number of tokens to read up to and including
+            the current token. None leaves the lower bound open.
+        lookahead: How many later tokens are visible. None leaves the
+            upper bound open.
+        offsets: Start and end positions in indices for each head and
+            tile row. Adjacent rows share an endpoint. None means the
+            loop can compute its bounds directly.
+        indices: Column tile numbers in visit order, or None when the
+            position in the loop is already the column tile number.
+        first_head: Global number of this device's first query head.
+            None means local and global indices agree.
+        dense_interior: Whether the loop can skip mask checks away from
+            the diagonal when the batch has no padding.
+        block_aligned: Whether every tile in the explicit list is fully
+            visible. Only such lists can omit per-token mask checks.
     """
 
     length: int = jax.tree.static()
@@ -181,8 +208,20 @@ class TileList:
     indices: Any = None
     first_head: Any = None
     dense_interior: bool = jax.tree.static(default=False)
+    block_aligned: bool = jax.tree.static(default=False)
 
-    def _global_head(self, head: jax.Array) -> jax.Array:
+    #### public methods ####
+
+    def global_head_index(self, head: jax.Array) -> jax.Array:
+        """Translate a query head number on this device to its number in the model.
+
+        Args:
+            head: Zero-based index among the query heads on this device.
+
+        Returns:
+            The head index used by the mask. If this device owns heads
+            4 through 7, its local head 1 corresponds to global head 5.
+        """
         return head if self.first_head is None else head + self.first_head[()]
 
     def bounds(self, head: jax.Array, row: jax.Array) -> tuple[Any, Any]:
@@ -197,7 +236,7 @@ class TileList:
         """
         if self.offsets is not None:
             tile = lax.div(row, jnp.int32(self.rows))
-            head = self._global_head(head)
+            head = self.global_head_index(head)
             return self.offsets[head, tile], self.offsets[head, tile + 1]
 
         # Round the first and last readable tokens out to whole tiles.
@@ -224,7 +263,7 @@ class TileList:
             Start and exclusive stop positions for the gradient loop.
         """
         if self.offsets is not None:
-            head = self._global_head(head)
+            head = self.global_head_index(head)
             return self.offsets[head, tile], self.offsets[head, tile + 1]
         start: Any = 0
         stop: Any = self.length // self.columns
@@ -238,6 +277,83 @@ class TileList:
             earlier = (self.history - 1 + self.columns - 1) // self.columns
             start = jnp.maximum(0, tile - earlier) if earlier else tile
         return start, stop
+
+    def padded(
+        self, padding_mask: jax.Array, local_heads: int, *, transpose: bool = False
+    ) -> "TileList":
+        """Drop visits to key tiles made entirely of padding.
+
+        Forward and dQ compact each row's candidate keys in order. For
+        dK and dV the key tile stays fixed, so one flag can skip the
+        entire list of queries without changing any indices.
+
+        Args:
+            padding_mask: A [batch, tokens] array. False hides a key.
+            local_heads: Number of query heads assigned to this device.
+            transpose: True for a list of queries per key tile.
+
+        Returns:
+            A plan for this batch. A contiguous window shares its lists
+            across heads. An explicit mask keeps a list per local head.
+        """
+        keys = self.rows if transpose else self.columns
+        valid = key_tile_counts(padding_mask, keys)
+        if transpose:
+            return PaddedTileList(
+                **vars(self), valid_keys=(valid > 0).astype(jnp.int32)
+            )
+
+        if self.offsets is None:
+            # Round the two ends out to whole tiles, just as in bounds().
+            row = np.arange(0, self.length, self.rows, dtype=np.int32)[None, :]
+            start = np.zeros_like(row)
+            end = np.full_like(row, self.length)
+            if self.history is not None:
+                start = np.maximum(row + 1 - self.history, 0) // keys
+            if self.lookahead is not None:
+                end = np.minimum(row + self.rows + self.lookahead, self.length)
+            counts = (end + keys - 1) // keys - start
+        else:
+            start = self.offsets[:, :-1]
+            counts = np.diff(self.offsets, axis=1)
+
+        slots = np.arange(max(1, counts.max()), dtype=np.int32)
+        active = slots < counts[..., None]
+        columns = start[..., None] + slots
+        if self.indices is not None:
+            columns = self.indices[np.where(active, columns, 0)]
+        candidates = jnp.asarray(np.where(active, columns + 1, 0))
+        if self.first_head is not None and self.offsets is not None:
+            candidates = lax.dynamic_slice_in_dim(
+                candidates, self.first_head, local_heads
+            )
+        remaining, indices = partition_tiles(candidates, valid)
+        plan = replace(self, offsets=None, indices=indices.reshape(-1))
+        return PaddedTileList(**vars(plan), visit_counts=remaining)
+
+    def batch_bounds(
+        self,
+        batch: jax.Array,
+        head: jax.Array,
+        tile: jax.Array,
+        row: jax.Array | None = None,
+    ) -> tuple[Any, Any]:
+        """Locate the range of visits for a row in this batch item.
+
+        Args:
+            batch: Device-local example number.
+            head: Device-local query head number.
+            tile: Row tile index.
+            row: First token of the row for a rectangular tile. Leave
+                this out for a square tile.
+
+        Returns:
+            Start and exclusive stop positions for tile_number(). They
+            are equal when the row has no visits.
+        """
+        if row is None:
+            return self.square_bounds(head, tile)
+        return self.bounds(head, row)
 
     def reduce_tiles(
         self, padding: Any, start: Any, stop: Any, visit: Any, state: Any
@@ -263,6 +379,7 @@ class TileList:
         if self.rows == 2 * self.columns:
             # Both buffer slots are known at compile time within a pair.
             def visit_pair(pair: jax.Array, result: Any) -> Any:
+                """Process two successive column tiles using alternate buffers."""
                 result = interior(pair * 2, result)
                 return interior(pair * 2 + 1, result)
 
@@ -322,7 +439,7 @@ class TileList:
         Returns:
             A boolean tile. True allows a query to read that key.
         """
-        visible = valid & mask(i, j, head=self._global_head(head))
+        visible = valid & mask(i, j, head=self.global_head_index(head))
         return jnp.broadcast_to(visible, jnp.broadcast_shapes(i.shape, j.shape))
 
     @staticmethod
@@ -352,7 +469,7 @@ class TileList:
         """
         if isinstance(heads, int):
             heads = QueryHeads(heads)
-        plan = TileList._for_heads(
+        plan = TileList.for_all_heads(
             mask,
             length,
             heads.count,
@@ -367,7 +484,7 @@ class TileList:
 
     @staticmethod
     @lru_cache(maxsize=32)
-    def _for_heads(
+    def for_all_heads(
         mask: Mask,
         length: int,
         heads: int,
@@ -377,12 +494,28 @@ class TileList:
         transpose: bool = False,
         pair_columns: bool = False,
     ) -> "TileList":
-        """Build static fetch lists. JAX embeds the arrays in the compiled program.
+        """Find the nonempty attention tiles for every head in the model.
 
-        Forward and dQ traverse keys. dK and dV traverse the transpose of
-        the same pattern. An overridden predicate can introduce holes even
-        in a subclass of a window mask, so only use bounds for the inherited
-        predicate.
+        A sliding window gives a contiguous range of tiles. A custom mask
+        can leave gaps, so this method counts visible query-key pairs and
+        records only the tiles that contain at least one. Devices reuse the
+        same cached plan and select their own heads in TileList.new().
+
+        Args:
+            mask: Rule for which keys each query can read, before padding.
+            length: Tokens per sequence. Must divide evenly into both
+                row and column tiles.
+            heads: Total number of query heads across devices.
+            rows: Number of tokens held fixed during a row of visits.
+            columns: Number of tokens fetched in each visit.
+            transpose: If True, hold keys fixed and visit queries to
+                compute key and value gradients.
+            pair_columns: Allow two adjacent key tiles to share a loop
+                iteration when a query tile spans twice as many tokens.
+
+        Returns:
+            A cached plan with global head indices. It stores either
+            window bounds or the offsets and indices of nonempty tiles.
         """
         if type(mask).__call__ is Mask.__call__:
             first, last = mask.key_offsets
@@ -406,14 +539,10 @@ class TileList:
                     length, rows, columns, history, last, dense_interior=dense_interior
                 )
 
-        size = gcd(64, rows, columns)
-        visible = TileList._nonempty_tiles(mask, length, heads, size)
-        if transpose:
-            visible = visible.swapaxes(1, 2)
-        blocks = visible.reshape(
-            heads, length // rows, rows // size, length // columns, columns // size
+        counts = TileList.rectangle_counts(
+            mask, length, heads, rows, columns, transpose
         )
-        active = blocks.any(axis=(2, 4))
+        active = counts > 0
         if active.all():
             return TileList(length, rows, columns)
         # Each row ends at the next row's start. Repeat the last offset at
@@ -431,21 +560,72 @@ class TileList:
             columns,
             offsets=offsets,
             indices=indices,
+            block_aligned=bool((counts[active] == rows * columns).all()),
         )
 
     @staticmethod
+    def rectangle_counts(
+        mask: Mask, length: int, heads: int, rows: int, columns: int, transpose: bool
+    ) -> np.ndarray[Any, Any]:
+        """Count visible pairs in the rectangles visited by a kernel.
+
+        The forward and gradient kernels often choose different tile
+        shapes. Summing the same small squares lets them share the work
+        of evaluating the mask.
+
+        Args:
+            mask: Visibility rule before batch padding.
+            length: Tokens per sequence, divisible by both tile dimensions.
+            heads: Total query heads across devices.
+            rows: Number of tokens held fixed in each row of visits.
+            columns: Number of tokens fetched per visit.
+            transpose: If True, hold keys fixed and visit query tiles.
+
+        Returns:
+            Counts shaped [heads, row tiles, column tiles]. A count of
+            zero skips the tile. A count of rows times columns lets the
+            kernel use every pair without checking the mask.
+        """
+        size = gcd(64, rows, columns)
+        visible = TileList.tile_counts(mask, length, heads, size)
+        if transpose:
+            visible = visible.swapaxes(1, 2)
+        blocks = visible.reshape(
+            heads, length // rows, rows // size, length // columns, columns // size
+        )
+        return np.asarray(blocks.sum(axis=(2, 4)))
+
+    @staticmethod
     @lru_cache(maxsize=16)
-    def _nonempty_tiles(
+    def tile_counts(
         mask: Mask, length: int, heads: int, size: int
     ) -> np.ndarray[Any, Any]:
-        """Find square tiles containing at least one visible key before padding."""
+        """Count how many query-key pairs a mask allows in each square tile.
+
+        For a tile of side 64, a count of zero means the kernel can skip
+        the tile. A count of 4,096 means every pair is visible. Any other
+        count means individual pairs still need a mask check. The counts
+        are cached before padding so different batches can reuse them.
+
+        Args:
+            mask: Rule for deciding which keys a query may read.
+            length: Number of queries and keys in each sequence.
+            heads: Total number of query heads across devices.
+            size: Tokens on each side of a tile. Must divide length.
+
+        Returns:
+            A NumPy array of integer counts shaped
+            [heads, length / size, length / size]. The last two axes
+            index query tiles and key tiles, respectively.
+        """
         # Evaluate up to 4 MiB of boolean entries at a time. Keep the
-        # reduction on device and transfer only the small table of flags.
+        # reduction on device and transfer only the small table of counts.
         tiles = length // size
         chunk = gcd(tiles, max(1, (4 << 20) // (length * size)))
         chunks_per_head = tiles // chunk
 
         def check_visibility(index: jax.Array) -> jax.Array:
+            """Count visible pairs for a chunk of query tiles on one head."""
             head = index // chunks_per_head
             start = (index % chunks_per_head) * chunk * size
             i = start + jnp.arange(chunk * size, dtype=jnp.int32)
@@ -453,7 +633,7 @@ class TileList:
             visible = mask(i[:, None], j[None, :], head=head)
             table = jnp.broadcast_to(visible, (i.size, j.size))
             blocks = table.reshape(chunk, size, tiles, size)
-            return blocks.any((1, 3))
+            return blocks.astype(jnp.bool_).sum((1, 3), dtype=jnp.int32)
 
         # The plan describes all heads. A shard_map's local mesh cannot
         # partition these compile-time constants, even on the first trace.
@@ -465,3 +645,75 @@ class TileList:
             return np.asarray(lax.map(check_visibility, indices)).reshape(
                 heads, tiles, tiles
             )
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class PaddedTileList(TileList):
+    """Keep the batch's visit counts separate from the cached structural mask.
+
+    Attributes:
+        visit_counts: Number of nonempty key tiles per example, head
+            and row after padding. The corresponding lists in indices
+            have a fixed capacity so the next batch can reuse the program.
+        valid_keys: One integer per example and key tile for dK and dV.
+            Zero means every key in the tile is padding.
+    """
+
+    visit_counts: Any = None
+    valid_keys: Any = None
+
+    #### public methods ####
+
+    def batch_bounds(
+        self,
+        batch: jax.Array,
+        head: jax.Array,
+        tile: jax.Array,
+        row: jax.Array | None = None,
+    ) -> tuple[Any, Any]:
+        """Skip the keys excluded by this batch item's padding flags.
+
+        Args:
+            batch: Device-local example number.
+            head: Device-local query head number.
+            tile: Row tile index.
+            row: First token of the row for a rectangular tile. Leave
+                this out for a square tile.
+
+        Returns:
+            Start and exclusive stop positions for tile_number(). They
+            are equal when the row has no visits.
+        """
+        if self.visit_counts is not None:
+            batch_size, heads, rows = self.visit_counts.shape
+            capacity = self.indices.shape[0] // (batch_size * heads * rows)
+            h = 0 if heads == 1 else head
+            first = ((batch * heads + h) * rows + tile) * capacity
+            return first, first + self.visit_counts[batch, h, tile]
+
+        start, stop = super().batch_bounds(batch, head, tile, row)
+        if self.valid_keys is not None:
+            # Triton needs identical types for the static start and the
+            # batch-dependent end of the gradient loop.
+            start = jnp.int32(start)
+            stop = start + self.valid_keys[batch, tile] * (jnp.int32(stop) - start)
+        return start, stop
+
+
+#### public functions ####
+
+
+def pack_key_bits(flags: jax.Array) -> jax.Array:
+    """Store the visibility of 32 consecutive keys in each integer.
+
+    Args:
+        flags: An array of boolean flags. The last axis indexes keys
+            and must have a length divisible by 32.
+
+    Returns:
+        Int32 words with the same leading axes. The least significant
+        bit of each word describes the first key in its group.
+    """
+    flags = flags.reshape(*flags.shape[:-1], -1, 32).astype(jnp.int32)
+    return jnp.sum(flags << jnp.arange(32), axis=-1, dtype=jnp.int32)

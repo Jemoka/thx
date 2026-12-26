@@ -198,14 +198,19 @@ class BaseAttentionBackend(Module):
 
     @staticmethod
     @cache
-    def warn_fallback(requested: str, reason: str, fallback: str = "builtin") -> None:
+    def log_fallback(
+        requested: str, reason: str, fallback: str = "builtin", note: str | None = None
+    ) -> None:
         """Explain each unsupported request once per process.
 
         Args:
             requested: Name of the requested backend.
             reason: Why the backend cannot run this call.
             fallback: Name of the replacement backend.
+            note: Optional sentence explaining a consequence of the fallback.
         """
+        if note:
+            reason = f"{reason}. {note}"
         logger.warning(
             "ATTENTION | falling back from {} to {} because {}",
             requested,

@@ -67,7 +67,7 @@ def test_fetch_order(mask, rows, columns, transpose):
             np.testing.assert_array_equal(actual, np.flatnonzero(active))
 
 
-@pytest.mark.parametrize("mask", [CausalWindow(window=1), Alternating(), SparseHistory(), Empty(), Neighborhood()])
+@pytest.mark.parametrize("mask", [CausalWindow(window=2), Alternating(), SparseHistory(), Empty(), Neighborhood()])
 @pytest.mark.parametrize("kind", ["NVIDIA H100", "NVIDIA B200"])
 def test_auto_flex(monkeypatch, mask, kind):
     """Supported GPUs use Flex for windowed and custom masks unless explicitly disabled."""
@@ -75,6 +75,8 @@ def test_auto_flex(monkeypatch, mask, kind):
     monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
     device = jax.sharding.AbstractDevice(kind, None, "gpu")
     mesh = jax.sharding.AbstractMesh((1,), ("batch",), abstract_device=device)
+    # A two-token window is cuDNN-eligible, even when exporting on CPU.
+    monkeypatch.setattr(jax.nn, "dot_product_attention", lambda q, k, v, **kw: q)
     q = jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16)
 
     def lower(backend):
@@ -88,16 +90,10 @@ def test_auto_flex(monkeypatch, mask, kind):
     assert "mosaic_gpu" not in lower("auto")
 
 
-@pytest.mark.parametrize("kind,mask,unpadded_flex", [
-    ("NVIDIA H100", Causal(), True),
-    ("NVIDIA H100", CausalWindow(window=95), True),
-    ("NVIDIA H100", Mask(), False),
-    ("NVIDIA B200", Causal(), False),
-    ("NVIDIA B200", CausalWindow(window=95), True),
-    ("NVIDIA B200", Mask(), False),
-])
-def test_auto_padding(monkeypatch, kind, mask, unpadded_flex):
-    """A padding argument selects Flex even when unpadded inputs prefer cuDNN."""
+@pytest.mark.parametrize("kind", ["NVIDIA H100", "NVIDIA B200"])
+@pytest.mark.parametrize("mask", [Causal(), CausalWindow(window=95), Mask()])
+def test_auto_padding(monkeypatch, kind, mask):
+    """Both padded and plain calls fall back to Mosaic when CuTe is unavailable."""
     monkeypatch.delenv("THESEUS_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("THESEUS_PURE_JAX", raising=False)
     device = jax.sharding.AbstractDevice(kind, None, "gpu")
@@ -116,7 +112,7 @@ def test_auto_padding(monkeypatch, kind, mask, unpadded_flex):
             return export.export(f, platforms=["cuda"])(q, padding).mlir_module()
 
     assert "mosaic_gpu" in lower(pad)
-    assert ("mosaic_gpu" in lower(None)) == unpadded_flex
+    assert "mosaic_gpu" in lower(None)
     assert "mosaic_gpu" not in lower(pad, "cudnn")
     assert "mosaic_gpu" not in lower(None, "builtin")
     monkeypatch.setenv("THESEUS_PURE_JAX", "1")
@@ -162,7 +158,8 @@ def test_tiled_pipeline(monkeypatch, width, mask, padded, mma):
     """Check masking, softmax and tile boundaries for both GPU layouts on CPU."""
     from jax.experimental.pallas import mosaic_gpu as gpu
     from jax._src.pallas.mosaic_gpu import core
-    from jax._src.pallas.mosaic_gpu.interpret.params import force_gpu_interpret_mode
+    from functools import partial
+    from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams
 
     # JAX 0.10's CPU interpreter lacks layout_cast and transposed SMEM refs.
     # Transpose the K tile after reading it out of simulated shared memory.
@@ -198,8 +195,10 @@ def test_tiled_pipeline(monkeypatch, width, mask, padded, mma):
         pad = jnp.arange(256)[None] >= jnp.array([[133], [256]])
         pad = pad.at[0, 159:163].set(False)
     expected = BaseAttentionBackend()(q, k, v, mask=mask, padding_mask=pad)
-    with force_gpu_interpret_mode():
-        actual, normalizer = pipeline.tiled_attention(q, k, v, pad, mask, mma, save_normalizer=True)
+    # Only the attention kernel uses Mosaic. The tile list builder
+    # runs in the ordinary Triton interpreter on CPU.
+    monkeypatch.setattr(gpu, "kernel", partial(gpu.kernel, interpret=InterpretGPUParams()))
+    actual, normalizer = pipeline.tiled_attention(q, k, v, pad, mask, mma, save_normalizer=True)
     assert normalizer.shape == (2, 2, 256) and normalizer.dtype == jnp.float32
     scores = jnp.einsum("bthd,bshd->bhts", q.astype(float), k.astype(float)) / width**0.5
     keep = Inputs(q, k, v, mask, pad, None).visibility()
@@ -237,7 +236,8 @@ def test_flex_pullback(monkeypatch, mask):
 
         return jax.jit(jax.grad(loss, (0, 1, 2), has_aux=True))(q, k, v)
 
-    for a, b in zip(jax.tree.leaves(run(FlexAttention())), jax.tree.leaves(run(BaseAttentionBackend()))):
+    actual = run(FlexAttention(forward="native"))
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(run(BaseAttentionBackend()))):
         np.testing.assert_allclose(a.astype(float), b.astype(float), atol=0.03, rtol=0.03)
 
 

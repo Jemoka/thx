@@ -112,6 +112,19 @@ def simulated_mma(monkeypatch, request):
     mma = request.param
     from jax.experimental.pallas import mosaic_gpu as gpu
     from jax._src.pallas.mosaic_gpu import core
+    from jax._src.pallas.mosaic_gpu.interpret.params import force_gpu_interpret_mode
+    from theseus.model.attention.backend.flex import tiles
+
+    # The Mosaic simulator only accepts scalar memory indices. Let the
+    # ordinary Pallas interpreter run the separate Triton compaction step.
+    partition = tiles.partition_tiles
+
+    def partition_keys(*args):
+        """Run the same vector gathers and scatters used on the GPU."""
+        with force_gpu_interpret_mode(None):
+            return partition(*args)
+
+    monkeypatch.setattr(tiles, "partition_tiles", partition_keys)
 
     monkeypatch.setattr(core, "layout_cast", lambda x, *a, **kw: x)
     monkeypatch.setattr(gpu, "layout_cast", lambda x, *a, **kw: x)

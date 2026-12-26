@@ -30,14 +30,12 @@ A run can use several backends. For example, the prompt may use
 
 | On this chip | `auto` tries first | What fits |
 |---|---|---|
-| H100, H200, GH200 | `cudnn` | Full attention without padding or score modifiers |
-| H100, H200, GH200 | `flex` | Causal, windowed or custom masks, padding or score modifiers |
-| B100, B200, B300 | `cudnn` | Full or causal attention without padding or score modifiers |
-| B100, B200, B300 | `flex` | Windowed or custom masks, padding or score modifiers |
+| H100, H200, GH200, B100, B200, B300 | `flex` | All supported self-attention, including full and causal |
 | RTX 5090 and Ampere | `cudnn` | Full, causal or windowed attention, including left padding |
-| RTX PRO 6000 Blackwell | `flex` | Causal windows up to 128 keys without score modifiers, including left padding |
+| Ada and RTX PRO 6000 Blackwell | `cudnn` | Long, unpadded sequences at the [lengths below](#when-does-cudnn-win), without score modifiers |
+| Ada and RTX PRO 6000 Blackwell | `flex` | Other supported self-attention without score modifiers, including custom masks and padding |
 | Ada, GB10 and RTX PRO 6000 Blackwell | `flex` | Large self-attention calls with score modifiers |
-| Ada, GB10 and RTX PRO 6000 Blackwell | `cudnn` | Other full, causal or windowed attention, including left padding |
+| Ada, GB10 and RTX PRO 6000 Blackwell | `cudnn` | Other full, causal or windowed attention |
 | TPU v6e | `tlex` | Full, causal or windows up to 128 keys from 2,048 tokens |
 | TPU v6e | `tlex` | Custom score modifiers at 2,048 tokens |
 | TPU v4, v5e, v5p | `jax_tpu` | Full or causal attention, including left padding |
@@ -49,6 +47,28 @@ cuDNN on supported GPUs and XLA elsewhere. A dense boolean mask
 uses XLA. Different query and value widths use `reference`.
 
 ## What changes between backends?
+
+**FlashAttention 4** (`fa4`) runs Dao's fused NVIDIA kernels directly.
+It accepts FP16 or BF16 self-attention with 64 or 128 features per head,
+equal query and key lengths divisible by 128, and no padding, cache
+offset or score modifier. Use `Mask()`, `Causal()` or `CausalWindow(...)`.
+A custom subclass can change which keys a query can read, so it belongs
+on the Flex path.
+
+One CuTe call computes the scores, softmax and weighted values. During
+training a second call prepares the row statistics, computes all three
+gradients and converts them to the input dtype on the JAX stream.
+Query heads that share a key head accumulate their key and value
+gradients in extra FP32 buffers. Atomic additions can change the last
+bits between runs. A one-token window simply copies each value to the
+query heads that read it.
+
+Use `backend="fa4"` or `THESEUS_ATTN_BACKEND=fa4` to request this backend.
+Look for `fa4` and `fa4 backward` in the log. Flex tuning settings have
+no effect on these calls. The CUDA dependency groups install NVIDIA's
+DSL from wheels. The adapter imports no Torch and needs no local nvcc.
+JAX compiles the kernels during worker warmup and reuses matching
+specializations within the process.
 
 **FlexAttention** (`flex`) keeps one block of queries on the GPU.
 It fetches keys and values in blocks called **tiles**. The mask
@@ -67,28 +87,85 @@ maximum, sum and weighted value for each query. It can then reuse
 the buffer without saving a full table of scores.
 Flex accepts BF16 and FP16 self-attention with 64 or 128 features
 per head and a sequence length divisible by 128.
-On B100, B200 and B300, Flex uses TCGen05 instructions to multiply tiles.
+
+Flex can use the same FlashAttention 4 kernels for either pass. For
+custom masks, it supplies the allowed key tiles per head and query tile.
+Backward transposes the traversal and visits Q tiles per KV tile.
+Each row has two lists. FlashAttention reads full tiles directly and
+checks individual pairs only in partial tiles. Flex stores window bounds
+or packed visibility bits for these checks. It shares identical bit
+patterns across tiles. If a custom mask would require more than 16 MiB
+before sharing, or more than eight partial tiles per query tile on
+average, Flex evaluates it directly with Mosaic or Triton.
+
+Padding can change on every call. Flex counts real keys once per key
+tile, drops empty tiles and moves tiles with holes to the partial list.
+For causal attention, every key tile has a consecutive run of query
+tiles in backward. The kernel computes their indices from the first
+query and the visit count. It still checks individual padding bits
+where needed. Score modifiers and their gradients stay in native Flex.
+
+An interleaved mask such as `(i + j + head) % 2 == 0` touches every
+ordinary tile. Flex checks whether each query group reads exactly one
+key group, verifies every pair and caches that result. When this works,
+it folds the groups into the head dimension, or into the batch dimension
+when each group needs its own padding flags. The two half-length problems
+use full attention. JAX differentiates the input and output permutations.
+This applies to power-of-two periods up to 64 when each group has a
+multiple of 128 tokens. Arbitrary predicates still require a quadratic
+scan at trace time, in bounded chunks.
+
+To request CuTe inside Flex for both passes, set `forward: fa4` and
+`backward: fa4` under `kernel.flex`. Look for `flex (fa4)` and
+`flex backward (fa4)` in the log. A pass that cannot use CuTe keeps
+the native Flex implementation. Use `forward: native` and
+`backward: auto` for the original implementation.
+
+### When does cuDNN win?
+
+On L40, H100 NVL and RTX PRO 6000 Blackwell, Flex ran full attention
+faster in 47 of 48 short-sequence comparisons. For longer sequences the
+result depended on head width and mask. For plain attention, `auto`
+switches to cuDNN at the lengths below. A dash means it stays with Flex.
+These are estimates from BF16 forward and backward timings in
+[the dispatch tables](../Reference/model/attention/dwim.md).
+
+| GPU | Mask | Width 64 | Width 128 |
+|---|---|---:|---:|
+| Ada | Full | 12,288 | 4,096 |
+| Ada | Causal | 16,384 | 10,240 |
+| RTX PRO 6000 Blackwell | Full | — | 16,384 |
+| RTX PRO 6000 Blackwell | Causal | — | — |
+
+These cutoffs apply only to the exact `Mask()` and `Causal()` types,
+without padding or score modifiers. A subclass can change which keys
+are visible. Use an explicit backend to override automatic selection.
+
+### Which GPU kernels does Flex use?
+
+The native forward and gradients use Mosaic on Hopper and datacenter
+Blackwell. On B100, B200 and B300, Mosaic uses TCGen05 to multiply tiles.
 It starts the next query-key product during softmax. With BF16,
 it rescales a row only when a weight would exceed 256.
 GB10 and RTX Blackwell lack those instructions.
 
-On B200, cuDNN ran faster for plain full and causal attention.
-Flex was faster with left padding or ALiBi.
+On B100, B200 and B300, plain full and causal attention use the
+FlashAttention kernels in both directions. We checked the compiler
+output for these targets. The earlier B200 timings compared cuDNN
+with native Mosaic. FlashAttention timings on B200 are still pending.
 
 For an unpadded batch, omit `padding_mask`. Even an all-True array
 counts as padding for backend selection. This lets JAX choose a
 kernel while tracing, without reading the array on every layer.
 
-On Ada, GB10 and RTX PRO 6000 Blackwell, Flex uses Triton.
-Set `backend="flex"` to use it with or without a score modifier.
+On Ampere, Ada, GB10 and RTX Blackwell, native Flex uses Triton.
+Set `backend="flex"` to use Flex with or without a score modifier.
 Each key head accumulates gradients from all its query heads.
 With few key heads, a short sequence can leave the GPU idle.
 
-For ordinary causal attention with a padding mask, `auto` uses Triton
-on L40, L40S and RTX 6000 Ada when each query head has its own key head.
-When query heads share keys, the minimum length is 2,048 tokens at width
-64 and 4,096 at width 128. These thresholds come from L40 measurements.
-Omitting the mask keeps ordinary causal attention on cuDNN.
+On Ada and RTX PRO 6000 Blackwell, `auto` selects Flex for padded
+self-attention without score modifiers. The device checks the padding
+array, including any holes in the middle of a sequence.
 
 For modified scores, `auto` selects Triton when the device meets both limits.
 
@@ -101,7 +178,7 @@ For example, one sequence of 2,048 tokens with four key heads
 meets both thresholds. Under `architecture.attention.kernel.flex`,
 set `auto_triton_min_kv_tokens` and `auto_triton_min_kv_pairs` to adjust them.
 With Triton, `backward_tile` sets the width of a square gradient tile.
-By default backward uses 64 queries and 64 keys. Forward pairs
+By default backward uses 64 queries and 64 keys. Triton forward pairs
 128 queries with 32 keys to reuse each key across more queries.
 If two query tiles do not fit evenly, forward keeps one.
 If the selected tiles exceed the shared memory budget, Theseus
@@ -117,6 +194,8 @@ those neighboring tiles together.
 Triton uses each device’s local batch, head count and visible window.
 It needs the chip’s L2 size and streaming multiprocessor count to
 change the order.
+
+### Other backends
 
 **Splash** (`jax_tpu`) is JAX’s tiled TPU implementation.
 It skips blocks hidden by the mask. Theseus uses Splash for BF16
@@ -204,10 +283,28 @@ inputs = Inputs.new(q, k, v, mask=Causal())
 output = dwim(inputs)
 ```
 
+On a supported NVIDIA worker, pass an instance to require the direct
+kernel. The instance checks the device and input layout and raises an
+error for unsupported calls. As with other backends, the string name
+warns and selects `builtin` for unsupported devices or inputs.
+
+```python
+from theseus.model.attention.backend import FA4, FlexAttention
+
+direct = FA4()(q, k, v, mask=Causal())
+named = dwim(inputs, backend="fa4")
+flex = FlexAttention(forward="fa4", backward="fa4")
+with_fallback = flex(q, k, v, mask=Causal())
+```
+
+`FA4.supports(inputs)` checks only input metadata. The dispatcher checks
+the chip separately. A direct call needs a matching GPU and the CUTLASS
+DSL wheel at trace time. Use `flex` for native GPU fallbacks.
+
 To compare runs, leave the setting on `auto`.
 Set `THESEUS_ATTN_BACKEND=xla` for one run.
 An explicit backend name takes precedence over this variable.
-`THESEUS_PURE_JAX=1` disables Pallas kernels selected by name.
+`THESEUS_PURE_JAX=1` disables named Pallas and CuTe kernels.
 If a request cannot run, check the fallback warning.
 
 To add an implementation, [extend a backend](../How-to/adding/extending/attention/backend.md).
@@ -223,7 +320,8 @@ Leave them on their defaults when adding a backend.
 | `jax_tpu/auto_window_min_tokens` | Shortest sequence for a window |
 | `jax_tpu/auto_window_max_width` | Widest window, limited to one key tile |
 | `tlex/backward` | `auto`, `separate` or `fused` |
-| `flex/backward` | `auto`, `mosaic` or `triton` |
+| `flex/forward` | `auto`, `fa4` or `native` |
+| `flex/backward` | `auto`, `fa4`, `mosaic` or `triton` |
 
 On TPU v6e, `separate` computes the query gradient separately.
 `fused` computes all three gradients together.
@@ -236,7 +334,15 @@ For [custom modifiers](../How-to/adding/extending/attention/modifier.md) on v6e,
 Set `block_q` and `block_q_dkv` to 128 or 256.
 Both must divide the sequence length. Leave key sizes on `auto`.
 
-On Hopper and server Blackwell, Flex defaults to Mosaic.
-Setting a Triton option selects Triton in `auto`.
+After a CuTe forward on Ada, Hopper or SM120, `auto` chooses CuTe gradients
+for full and causal attention, wider windows and longer sparse lists.
+Native gradients avoid the extra conversion passes for short lists
+(512 or fewer query tokens per KV tile on average) and narrow windows.
+The window cutoff depends on the chip, head width and local query count.
+For up to 128 keys on Hopper, or up to 64 keys at width 64 on Ada,
+the default also uses native forward. Both directions can be requested
+separately. On other chips, the default backward remains native.
+Changing Triton tuning selects Triton backward
+in `auto` and conflicts with explicit `mosaic` or `fa4` backward.
 Under `flex`, the defaults are `backward_tile=64`, `num_warps=4`
 and `num_stages=2`.

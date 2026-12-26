@@ -1,7 +1,8 @@
-"""tiled_gradients chooses Mosaic or Triton before tracing the GPU code.
+"""Compute gradients for attention and any learned changes to its scores.
 
-ModifierVJP accumulates gradients for learned scores. Each GPU kernel
-owns disjoint rows. Its caller adds their partial sums after both passes.
+Each GPU thread block adds the contributions for the rows it owns.
+After the kernels finish, JAX combines the partial gradients of shared
+weights and token data.
 """
 
 from functools import partial
@@ -13,12 +14,17 @@ import jax.numpy as jnp
 
 from theseus.model.utils import using_chip
 from theseus.model.utils.softmax import probabilities
-from ....mask import Mask
+from ....mask import Causal, Mask
 from ....modifier import FetchWith
 from ...base import ModifierInputs, QueryHeads
+from ...fa4.utils import FlashLSE
 from ..base import FlexAttention, Gradients, GradientTiles
+from ..blocks import block_lists
 from .mosaic import Mosaic
 from .trt import Triton
+
+
+#### public functions ####
 
 
 def tiled_gradients(
@@ -29,14 +35,19 @@ def tiled_gradients(
     dy: jax.Array,
     padding_mask: jax.Array | None,
     mask: Mask,
-    log_normalizer: jax.Array,
+    log_normalizer: jax.Array | FlashLSE,
     *,
     tiles: GradientTiles = GradientTiles(),
     query_heads: QueryHeads | None = None,
     interpret: bool = False,
     modification: ModifierInputs | None = None,
 ) -> Gradients:
-    """Reconstruct attention probabilities one tile at a time.
+    """Differentiate self-attention using the row sums saved during the forward pass.
+
+    Each kernel reconstructs the probabilities of the visible keys from
+    the scores and the saved softmax denominator. The forward and backward
+    kernels may use different logarithm bases. This function converts the
+    saved values when the two passes use different conventions.
 
     Args:
         q: Query heads shaped [batch, tokens, query heads, features].
@@ -46,7 +57,9 @@ def tiled_gradients(
         dy: Gradient of the loss with respect to y.
         padding_mask: [batch, tokens] flags. True marks real keys.
         mask: Chooses which keys each query can read.
-        log_normalizer: Saved base-two log sum of exponentials per query.
+        log_normalizer: One float32 log denominator per batch item, query
+            head and query token. A FlashLSE stores natural logarithms.
+            An ordinary array stores base-two logarithms.
         tiles: Block sizes and implementation choice.
         query_heads: Global head count and the first local query head.
         interpret: Run Triton operations through the JAX interpreter.
@@ -58,12 +71,58 @@ def tiled_gradients(
         when a modifier was supplied.
     """
     heads = query_heads or QueryHeads(q.shape[2])
-    args = (q, k, v, y, dy, padding_mask, mask, log_normalizer)
     implementation = tiles.implementation
+    raw = isinstance(log_normalizer, FlashLSE)
+    if (
+        not interpret
+        and not tiles.has_custom_triton_settings
+        and (implementation == "fa4" or (implementation == "auto" and raw))
+    ):
+        from ...fa4.backward import flash_backward
+
+        force = implementation == "fa4" or tiles.forward == "fa4"
+        if modification is None:
+            lse = (
+                log_normalizer.values
+                if isinstance(log_normalizer, FlashLSE)
+                else log_normalizer * math.log(2)
+            )
+            # A padded full or causal row has a simple reverse traversal
+            # even when very few real keys remain.
+            short_run = padding_mask is not None and type(mask) in (Mask, Causal)
+            result = flash_backward(
+                q,
+                k,
+                v,
+                y,
+                dy,
+                lse,
+                mask,
+                force=force,
+                padding_mask=padding_mask,
+                blocks=partial(
+                    block_lists,
+                    mask,
+                    q.shape,
+                    heads,
+                    transpose=True,
+                    min_tokens=0 if force or short_run else 512,
+                ),
+            )
+            if result is not None:
+                FlexAttention.log_selection("flex backward (fa4)")
+                return result
+        if force:
+            FlexAttention.log_fallback(
+                "fa4 backward", "the device or mask needs native gradients", "flex"
+            )
+    if isinstance(log_normalizer, FlashLSE):
+        log_normalizer = log_normalizer.log2()
+    args = (q, k, v, y, dy, padding_mask, mask, log_normalizer)
     modifier = None if modification is None else ModifierVJP(modification, heads.first)
     if using_chip(*FlexAttention.TRITON_CHIPS):
         if implementation == "mosaic":
-            FlexAttention.warn_fallback(
+            FlexAttention.log_fallback(
                 "Mosaic backward", "this GPU requires Triton for Flex", "Triton"
             )
         implementation = "triton"
@@ -78,22 +137,32 @@ def tiled_gradients(
     return Mosaic(mma).compute(*args, query_heads=heads, modifier=modifier)
 
 
-class ModifierVJP(NamedTuple):
-    """Differentiate one score tile while its Q, K and V are in registers.
+#### public classes ####
 
-    dQ owns parameter and query data gradients. dK/dV owns key data
-    gradients, including the sum over query heads sharing a key head.
-    Each owner writes a disjoint partial sum. JAX reduces these once
-    after both kernels, without storing query-by-key gradients.
+
+class ModifierVJP(NamedTuple):
+    """Differentiate a function that changes attention scores before softmax.
+
+    The query gradient pass also computes gradients for learned weights
+    and per-query data. The key and value pass handles per-key data and
+    adds contributions from all query heads that share a key head.
+
+    Attributes:
+        modification: Function applied to the scores, its learned weights
+            and any extra data provided for individual queries or keys.
+        first_head: Global index of the first query head on this device.
+            None means that local head numbers already match the model.
     """
 
     modification: ModifierInputs
     first_head: jax.Array | None
 
+    #### public methods ####
+
     def partials(
         self, batch: int, heads: int, length: int, width: int, *, query: bool
     ) -> Any:
-        """Reserve space for parameter and token gradients.
+        """Describe the gradient buffers the kernel needs for one pass.
 
         Args:
             batch: Number of examples.
@@ -103,7 +172,9 @@ class ModifierVJP(NamedTuple):
             query: True for the query pass, False for the key-value pass.
 
         Returns:
-            Output shapes for this pass's parameter and token sums.
+            Two trees of float32 buffer specifications, one for shared
+            parameters and one for per-token data. Either can be None
+            if this pass has no gradients of that kind.
         """
         side = FetchWith.QUERY if query else FetchWith.KEYVALUE
         data = (
@@ -127,7 +198,7 @@ class ModifierVJP(NamedTuple):
 
     @staticmethod
     def zeros(partials: Any, width: int) -> Any:
-        """Start each gradient sum at zero.
+        """Create zero-valued accumulators for one tile's modifier gradients.
 
         Args:
             partials: Parameter and token output shapes from partials().
@@ -151,7 +222,10 @@ class ModifierVJP(NamedTuple):
         j: jax.Array,
         head: jax.Array,
     ) -> jax.Array:
-        """Apply the same score change in both passes.
+        """Apply a score modifier to one tile before computing softmax.
+
+        Per-query data is shared along each row. Per-key data is shared
+        down each column. Both gradient passes use this same convention.
 
         Args:
             scores: Scaled dot products for one tile.
@@ -196,7 +270,11 @@ class ModifierVJP(NamedTuple):
         *,
         center: bool = False,
     ) -> tuple[jax.Array, jax.Array, Any]:
-        """Differentiate the modified scores and add this tile's gradients.
+        """Recover attention probabilities and add this tile's modifier gradients.
+
+        The softmax derivative for one key depends on all the other keys
+        a query reads. When center is True, keep the per-query sums needed
+        to finish that correction after visiting the last tile.
 
         Args:
             sums: Parameter and token sums from earlier tiles.
@@ -282,7 +360,7 @@ class ModifierVJP(NamedTuple):
         tile: jax.Array,
         region: Any,
     ) -> None:
-        """Write one tile's gradient sums without atomics.
+        """Write one tile's gradient sums into its own part of the output.
 
         Args:
             partials: Destination buffers for parameter and token sums.
@@ -299,7 +377,11 @@ class ModifierVJP(NamedTuple):
                 dst[batch, head, index] = value
 
     def reduce(self, query: Any, key: Any) -> ModifierInputs:
-        """Combine the modifier gradients after both kernels finish.
+        """Combine contributions to each shared weight and each token.
+
+        A shared scalar weight receives contributions from all examples,
+        heads and tiles. Token data keeps its batch and token axes and
+        only needs a sum across heads.
 
         Args:
             query: Parameter sums and any query data gradients.

@@ -1,7 +1,7 @@
 """Dispatch a fast attention kernel.
 
 # Configuration
-dwim chooses a kernel to run attetion. There's a backend="[blah]"
+dwim chooses a kernel to run attention. There's a backend="[blah]"
 flag for choosing what backend runs. Since we hate indecision
 you can also set backend="auto".
 
@@ -21,27 +21,35 @@ When you do this dwim reads THESEUS_ATTN_BACKEND. If that's ALSO
 >>> out.shape
 (1, 512, 4, 128)
 
-# Implementations available to auto
+# Implementations available
 
-- `Reference` / `Dense JAX` - full QK^T matrix in standard JAX.
-- `XLA` - JAX's built-in `jax.nn.dot_product_attention` with implementation="xla".
-- `cuDNN` - NVIDIA's fused GPU attention kernel.
-- `Flex (Mosaic)` / `Flex (Triton)` - Theseus GPU attention, one block at a time.
-- `Splash` - JAX's blockwise attention kernel for TPUs.
-- `Tlex (causal)` - Theseus TPU attention that skips future keys.
-- `Tlex (scores)` - Theseus TPU attention with custom score modifiers.
+Pass the quoted string as `backend`. When several kernels share a name,
+the device, inputs and kernel settings determine which one runs.
+
+- `Auto` ("auto") - Choose a backend using the chart below.
+- `Reference` / `Dense JAX` ("reference") - Compute the full QK^T matrix in JAX.
+- `Builtin` ("builtin") - Choose cuDNN, XLA or dense JAX as shown in section 4.
+- `XLA` ("xla") - Request JAX's portable dot product attention.
+- `cuDNN` ("cudnn") - Request NVIDIA's fused attention kernel.
+- `Flex (FA)` ("flex") - Run Tri Dao's FlashAttention 4 kernels through CuTe.
+- `Flex (Mosaic)` ("flex") - Run Mosaic GPU kernels on Hopper, B100, B200 or B300.
+- `Flex (Triton)` ("flex") - Run Triton kernels on Ampere, Ada, RTX Blackwell or GB10.
+- `Splash` ("jax_tpu") - Run JAX's blockwise attention on TPU.
+- `JAX Mosaic` ("jax_hopper") - Run JAX's full FP16 attention on Hopper.
+- `Pallas` ("pallas") - Request Splash on TPU or JAX Mosaic on Hopper.
+- `Tlex (causal)` ("tlex") - Skip future keys on TPU v6e.
+- `Tlex (scores)` ("tlex") - Apply custom score modifiers on TPU v6e.
+- `FA` / `FlashAttention 4` ("fa4") - Run FlashAttention directly for full,
+  causal or sliding-window self-attention. Auto never selects this backend
+  directly because Flex can run the same kernels and also handles custom
+  masks, padding and score modifiers.
 
 # So what does auto do?
 Its time to play 2026's hit Family Friendly Christmas game:
 "which kernel runs under what conditions?"
 
-At a high level, the goals of this system is to 1) recognize that
-cuDNN seems to perform the best when things are "very regular", and
-jump to optimised kernels for specialized cases only when we have
-seen an improvement emperically (see README for Flex's implementation).
-
-In part, this is because cuDNN will grow and be updated faster than
-we can update Flex due to us being not full time NVIDIA engineers.
+The chart assumes default settings. Section 2d covers calls where Flex
+uses different kernels for forward and backward.
 
 ## Annotations
 Q, K and V are queries, keys and values.
@@ -51,11 +59,12 @@ mask selects query-key pairs. padding_mask marks real key tokens.
 
 ## The Game
 Start at 1. Read each section from top to bottom.
-Follow the first box with any matching line.
-A box on the right names the kernel.
+Follow the first box with any matching line. Indented lines give
+alternatives for the condition above them. The right box names the kernel.
 
-1. Start here
+### 1. Start here
 
+```text
 +-------------------------------------------------+        +------------------+
 | Q and V feature counts differ per head          |------> |    Reference     |
 +-------------------------------------------------+        +------------------+
@@ -71,49 +80,112 @@ A box on the right names the kernel.
 +-------------------------------------------------+
 | otherwise                                       |------> Go to 4 (Builtin)
 +-------------------------------------------------+
+```
 
-2. GPU
+### 2. GPU
 
-Plain means padding_mask=None and modifier=None.
-Even an all-True padding_mask counts as present.
-A narrow window means CausalWindow with window <= 128 and no modifier.
-N counts keys per device. N = batch size * K heads * T.
+W is the width of a CausalWindow, including the current key. Only the
+exact Mask, Causal and CausalWindow types are built in. Other mask
+classes count as custom.
 
+Plain means no padding mask and no score modifier. Direct `backend="fa4"`
+accepts plain built-in masks. Flex (FA) can also supply FlashAttention
+with custom masks and padding. Even an all-True array counts as padding.
+Score modifiers such as ALiBi use native Flex or a compatible Builtin
+implementation. ALiBi subtracts a distance penalty from each score.
+
+The boxes name the forward kernel. If FlashAttention is unavailable or
+the tile sizes do not divide T, Flex uses Mosaic in 2a and Triton in 2b.
+
+In 2a and 2b, Flex (FA) handles custom masks in two ways.
+
+- **Interleaved groups.** Group tokens by their position modulo G, where
+  G is 2, 4, 8, 16, 32 or 64 and each group has a multiple of 128 tokens.
+  On each head, query groups pair one-to-one with key groups. For example,
+  a checkerboard can pair even queries with even keys and odd queries
+  with odd keys. Each group runs full attention with its own padding.
+- **Tile lists.** Skip empty tiles, use every score in full tiles and
+  check individual pairs in partial tiles. Windows need only two bounds.
+  Other predicates use one bit per pair in each partial tile. Flex uses
+  its native kernel if the structural mask averages over eight partial
+  tiles per query tile or would need over 16 MiB before deduplication.
+
+Padding is a separate input. On each call Flex removes tiles with no
+real keys and moves full tiles with holes into the partial list. For
+example, hiding key 9 makes a full tile containing keys 0–63 partial.
+Changing the padding flags does not require a new compiled program.
+
+```text
 +-------------------------------------------------+
 | dtype is neither FP16 nor BF16                  |
-| D outside {64, 128}                             |
-| any modifier parameter is not scalar            |------> Go to 4 (Builtin)
-| plain Mask()                                    |
-| plain Causal() on B100, B200 or B300            |
-+-------------------------------------------------+        +------------------+
-| H100, H200, GH200, B100, B200 or B300           |------> |  Flex (Mosaic)   |
-+-------------------------------------------------+        +------------------+
-| L40, L40S or RTX 6000 Ada                       |------> Go to 2a
-+-------------------------------------------------+        +------------------+
-| RTX PRO 6000 Blackwell with a narrow window     |------> |  Flex (Triton)   |
-+-------------------------------------------------+        +------------------+
-| GB10 or RTX PRO 6000 Blackwell                  |------> Go to 2b
+| D outside {64, 128}                             |------> Go to 4 (Builtin)
+| any modifier parameter is not scalar            |
++-------------------------------------------------+
+| H100, H200 or GH200 (Hopper)                    |------> Go to 2a
+| B100, B200 or B300                              |
++-------------------------------------------------+
+| L40, L40S or RTX 6000 Ada (Ada)                 |------> Go to 2b
+| RTX PRO 6000 Blackwell (RTX Blackwell)          |
++-------------------------------------------------+
+| GB10                                            |------> Go to 2c
 +-------------------------------------------------+
 | otherwise                                       |------> Go to 4 (Builtin)
 +-------------------------------------------------+
+```
 
-2a. L40, L40S and RTX 6000 Ada
+### 2a. Hopper and B100/B200/B300
 
+```text
++-------------------------------------------------+        +--------------------+
+| W = 1 without a modifier                        |------> | Return V unchanged |
++-------------------------------------------------+        +--------------------+
+| custom mask with groups or lists, no modifier   |------> |     Flex (FA)      |
++-------------------------------------------------+        +--------------------+
+| modifier present                                |        |                    |
+| Hopper with W <= 128 and W < T                  |------> |   Flex (Mosaic)    |
+| any other custom mask                           |        |                    |
++-------------------------------------------------+        +--------------------+
+| otherwise                                       |------> |     Flex (FA)      |
++-------------------------------------------------+        +--------------------+
+```
+
+### 2b. Ada and RTX Blackwell
+
+```text
 +-------------------------------------------------+
-| modifier present                                |------> Go to 2b
+| modifier present                                |------> Go to 2c
 +-------------------------------------------------+
-| type(mask) is not Causal                        |
-| padding_mask=None                               |------> Go to 4 (Builtin)
-+-------------------------------------------------+        +------------------+
-| Q and K have equal head counts                  |        |                  |
-| D = 64 and T >= 2048                            |------> |  Flex (Triton)   |
-| D = 128 and T >= 4096                           |        |                  |
-+-------------------------------------------------+        +------------------+
-| otherwise                                       |------> Go to 4 (Builtin)
-+-------------------------------------------------+
+| plain Mask() or Causal() at or above the        |------> Go to 4 (Builtin)
+| corresponding length in the table below         |
++-------------------------------------------------+        +--------------------+
+| W = 1                                           |------> | Return V unchanged |
++-------------------------------------------------+        +--------------------+
+| custom mask with groups or lists                |------> |     Flex (FA)      |
++-------------------------------------------------+        +--------------------+
+| any other custom mask                           |------> |   Flex (Triton)    |
+| Ada with D = 64 and W <= 64                     |        |                    |
++-------------------------------------------------+        +--------------------+
+| otherwise                                       |------> |     Flex (FA)      |
++-------------------------------------------------+        +--------------------+
+```
 
-2b. Check the modifier
+The measurements below give the reason for each cuDNN exception.
+A dash means Flex handles every supported length.
 
+    GPU             Mask          D = 64   D = 128
+    Ada             Mask()        12,288     4,096
+    Ada             Causal()      16,384    10,240
+    RTX Blackwell   Mask()             -    16,384
+    RTX Blackwell   Causal()           -         -
+
+With a one-key window, the only visible value has weight one. Each
+query head gets its key head's V. A padded key gives zero instead.
+
+### 2c. Check the modifier
+
+N counts keys per device. N = batch size * K heads * T.
+
+```text
 +-------------------------------------------------+
 | no modifier                                     |
 | N < 8192                                        |------> Go to 4 (Builtin)
@@ -121,8 +193,34 @@ N counts keys per device. N = batch size * K heads * T.
 +-------------------------------------------------+        +------------------+
 | otherwise                                       |------> |  Flex (Triton)   |
 +-------------------------------------------------+        +------------------+
+```
 
-3. TPU
+### 2d. Which Flex kernel computes the gradients?
+
+Flex (Mosaic) and Flex (Triton) keep the same backend for both passes.
+After Flex (FA), backward also uses FlashAttention unless one of the
+rules below calls for native gradients. Native gradients use Flex (Mosaic)
+on Hopper, B100, B200 and B300, or Flex (Triton) on Ada and RTX Blackwell.
+
+- On B100, B200 and B300, plain full and causal attention use Flex (FA)
+  for both passes. Windows shorter than the sequence and sparse tiles
+  use Flex (Mosaic) for gradients.
+- For sparse tiles, use native gradients if the reverse traversal cannot
+  represent the mask or averages at most 512 query tokens per key tile.
+  Padded full and causal attention can use short runs too.
+- A window covering the sequence becomes causal. For shorter windows,
+  use native gradients up to the widths below. R is the number of query
+  rows on this device, batch size * Q heads * T.
+
+```text
+GPU or condition (first match)             D = 64    D = 128
+Hopper or R >= 131072                         256        256
+RTX Blackwell                                 128         64
+Ada with R >= 65536                            64        128
+Ada with R < 65536                             64          0
+```
+
+### 3. TPU
 
 TPU requires BF16. Other types go to 4.
 Splash requires all three conditions.
@@ -138,6 +236,7 @@ The Tlex score kernel requires all four conditions.
 
 MHA means Q and K have equal head counts.
 
+```text
 +-------------------------------------------------+        +------------------+
 | only the Tlex score conditions hold             |------> |  Tlex (scores)   |
 +-------------------------------------------------+        +------------------+
@@ -156,8 +255,9 @@ MHA means Q and K have equal head counts.
 +-------------------------------------------------+        +------------------+
 | otherwise                                       |------> |      Splash      |
 +-------------------------------------------------+        +------------------+
+```
 
-4. Builtin
+### 4. Builtin
 
 cuDNN requires all five conditions.
 - A GPU from section 2, or one listed here.
@@ -173,6 +273,7 @@ For FP16, any value of one indicates a vector.
 - K token count
 - T * (Q heads / K heads)
 
+```text
 +-------------------------------------------------+        +------------------+
 | modifier present and not ALiBi                  |------> |    Dense JAX     |
 +-------------------------------------------------+        +------------------+
@@ -182,125 +283,190 @@ For FP16, any value of one indicates a vector.
 +-------------------------------------------------+        +------------------+
 | otherwise                                       |------> |       XLA        |
 +-------------------------------------------------+        +------------------+
+```
 
-# Some numbers
+# GPU measurements
 
-    Flex            Mosaic on Hopper, Triton on RTX PRO 6000 Blackwell.
-    cuDNN           NVIDIA's fused attention through JAX 0.10.2.
-    Flex + graph    XLA replays the Flex kernels using a CUDA graph.
-    cuDNN + graph   XLA replays both cuDNN calls using a CUDA graph.
-    TE              Megatron Core 0.16.1 with NVIDIA Transformer Engine 2.22.0.
-    TE + graph      PyTorch replays both passes using fixed buffers.
+One BF16 sequence, 16 query heads, 128 features per head, no dropout.
+Each step starts with Q, K, V and the incoming gradient. We time the
+forward pass and all three gradients together, excluding projections.
+Times are medians of 21 synchronized calls after warmup, in milliseconds.
+We disabled JAX memory preallocation and checked for other GPU jobs.
 
-## Hoppers
+We reran Flex with JAX 0.10.2 and CUTLASS DSL 4.9.0. The H100 and RTX
+comparison tables retain the earlier cuDNN, XLA and Megatron measurements.
+The H100 hit its power limit on the longest sequences. Small differences
+between runs can come from clock speeds or launch overhead.
 
-One H100 NVL, BF16, causal attention.
-Batch size 1, 16 heads, 128 features per head. No padding or dropout.
-We timed forward and backward from Q, K and V, excluding projections.
-We set `backend="flex"` and `backend="cudnn"` explicitly.
-For these inputs, `backend="auto"` selects Flex.
-We discarded timings when another GPU client was detected.
+## Causal attention
 
-Median time over 21 runs after warmup (ms, lower is better)
+16 key/value heads, no padding. We forced each backend separately.
+Flex (FA) uses FlashAttention in both passes. FA + graph and cuDNN + graph
+use XLA's CUDA graph replay. We checked replay at 4,096 tokens with
+Nsight Systems. TE is Megatron Core 0.16.1 with Transformer Engine 2.22.0.
+TE + graph replays both passes in PyTorch with fixed buffers.
 
-    +--------+--------------------------------------------------+----------------------+
-    | Shape  |                     Theseus                      |       Megatron       |
-    +--------+---------+--------------+---------+---------------+---------+------------+
-    | Tokens |    Flex | Flex + graph |   cuDNN | cuDNN + graph |      TE | TE + graph |
-    +--------+---------+--------------+---------+---------------+---------+------------+
-    |  1,024 |   0.219 |        0.213 |   0.250 |         0.266 |   1.078 |      0.107 |
-    |  4,096 |   0.982 |        0.985 |   0.891 |         0.898 |   0.982 |      0.729 |
-    |  8,192 |   3.197 |        3.161 |   2.787 |         2.737 |   2.714 |      2.556 |
-    | 16,384 |  11.052 |       11.083 |   9.566 |         9.597 |   9.226 |      9.301 |
-    | 32,768 |  44.522 |       44.294 |  36.954 |        36.997 |  37.207 |     38.443 |
-    +--------+---------+--------------+---------+---------------+---------+------------+
+Peak memory in MiB includes the output, gradients and scratch space above
+the four inputs for one call. TE + graph includes capture. The timing
+loop keeps the previous JAX outputs alive until the next call returns.
 
-Peak GPU memory above Q, K, V and the incoming gradient (MiB, lower is better)
-This includes the output and gradients. JAX memory preallocation was off.
-For TE + graph, we measured memory during capture.
+### H100 NVL
 
-    +--------+--------------------------------------------------+----------------------+
-    | Shape  |                     Theseus                      |       Megatron       |
-    +--------+---------+--------------+---------+---------------+---------+------------+
-    | Tokens |    Flex | Flex + graph |   cuDNN | cuDNN + graph |      TE | TE + graph |
-    +--------+---------+--------------+---------+---------------+---------+------------+
-    |  1,024 |    16.1 |         16.1 |    24.1 |          24.1 |    24.1 |       24.1 |
-    |  4,096 |    64.5 |         64.5 |    96.5 |          96.5 |    96.5 |       96.5 |
-    |  8,192 |   129.0 |        129.0 |   193.0 |         193.0 |   193.0 |      193.0 |
-    | 16,384 |   260.0 |        260.0 |   386.0 |         386.0 |   387.0 |      387.0 |
-    | 32,768 |   520.0 |        520.0 |   772.0 |         772.0 |   772.0 |      772.0 |
-    +--------+---------+--------------+---------+---------------+---------+------------+
+Auto selects Flex (FA) at every length shown. One run of 21 steps.
 
-## Desktop Blackwells
+Time (ms)
 
-One RTX PRO 6000 Blackwell, BF16, causal attention.
-Batch size 1, 16 heads, 128 features per head. No padding or dropout.
-We start with Q, K and V and time both forward and backward.
-These timings exclude the projections.
-Both implementations selected cuDNN.
+    +--------+-------------------------------------------------+---------------------+
+    | Shape  |                     Theseus                     |      Megatron       |
+    +--------+-----------+------------+--------+---------------+--------+------------+
+    | Tokens | Flex (FA) | FA + graph |  cuDNN | cuDNN + graph |     TE | TE + graph |
+    +--------+-----------+------------+--------+---------------+--------+------------+
+    |  1,024 |     0.214 |      0.191 |  0.250 |         0.266 |  1.078 |      0.107 |
+    |  4,096 |     0.692 |      0.685 |  0.891 |         0.898 |  0.982 |      0.729 |
+    |  8,192 |     2.272 |      2.356 |  2.787 |         2.737 |  2.714 |      2.556 |
+    | 16,384 |     8.669 |      8.650 |  9.566 |         9.597 |  9.226 |      9.301 |
+    | 32,768 |    34.984 |     35.268 | 36.954 |        36.997 | 37.207 |     38.443 |
+    +--------+-----------+------------+--------+---------------+--------+------------+
 
-Median time (ms, lower is better)
-Each of three runs measured 21 steps after warmup.
-We report the median of the three medians.
+Peak memory (MiB)
 
-    +--------+-------------------------+-----------------------+
-    |        |         Theseus         |       Megatron        |
-    | Tokens +---------+---------------+---------+-------------+
-    |        |   cuDNN | cuDNN + graph |      TE |  TE + graph |
-    +--------+---------+---------------+---------+-------------+
-    |  1,024 |   0.281 |         0.317 |   0.521 |       0.149 |
-    |  4,096 |   1.261 |         1.407 |   1.373 |       1.126 |
-    |  8,192 |   4.256 |         4.330 |   4.053 |       3.617 |
-    | 16,384 |  13.459 |        13.539 |  13.296 |      13.052 |
-    +--------+---------+---------------+---------+-------------+
+    +--------+------------------------------------------------+--------------------+
+    | Shape  |                    Theseus                     |      Megatron      |
+    +--------+-----------+------------+-------+---------------+-------+------------+
+    | Tokens | Flex (FA) | FA + graph | cuDNN | cuDNN + graph |    TE | TE + graph |
+    +--------+-----------+------------+-------+---------------+-------+------------+
+    |  1,024 |      24.2 |       24.2 |  24.1 |          24.1 |  24.1 |       24.1 |
+    |  4,096 |      96.8 |       96.8 |  96.5 |          96.5 |  96.5 |       96.5 |
+    |  8,192 |     193.5 |      193.5 | 193.0 |         193.0 | 193.0 |      193.0 |
+    | 16,384 |     387.0 |      387.0 | 386.0 |         386.0 | 387.0 |      387.0 |
+    | 32,768 |     774.0 |      774.0 | 772.0 |         772.0 | 772.0 |      772.0 |
+    +--------+-----------+------------+-------+---------------+-------+------------+
 
-Our timing loop held onto the previous JAX outputs during each call.
-Releasing them first let XLA reuse the buffers. At 1,024 tokens,
-replay then took 0.266 ms instead of 0.317 ms.
+### RTX PRO 6000 Blackwell
 
-Peak GPU memory above Q, K, V and the incoming gradient (MiB, lower is better)
-We measured one call, including the output and gradients for Q, K and V.
-For TE + graph, we measured memory during capture.
+Auto selects Flex (FA) at every length shown. Median of three runs.
+In the earlier cuDNN test at 1,024 tokens, releasing the previous output
+before replay reduced the time from 0.317 to 0.266 ms.
 
-    +--------+-------------------------+-----------------------+
-    |        |         Theseus         |       Megatron        |
-    | Tokens +---------+---------------+---------+-------------+
-    |        |   cuDNN | cuDNN + graph |      TE |  TE + graph |
-    +--------+---------+---------------+---------+-------------+
-    |  1,024 |    48.0 |          48.0 |    32.1 |        32.1 |
-    |  4,096 |   192.0 |         192.0 |   128.5 |       128.5 |
-    |  8,192 |   384.0 |         384.0 |   257.0 |       257.0 |
-    | 16,384 |   514.0 |         514.0 |   515.0 |       515.0 |
-    +--------+---------+---------------+---------+-------------+
+Time (ms)
 
-These runs disabled JAX memory preallocation. With preallocation enabled,
-JAX used 32.1, 128.5, 257.0 and 514.0 MiB above the inputs.
+    +--------+-------------------------------------------------+---------------------+
+    | Shape  |                     Theseus                     |      Megatron       |
+    +--------+-----------+------------+--------+---------------+--------+------------+
+    | Tokens | Flex (FA) | FA + graph |  cuDNN | cuDNN + graph |     TE | TE + graph |
+    +--------+-----------+------------+--------+---------------+--------+------------+
+    |  1,024 |     0.239 |      0.249 |  0.281 |         0.317 |  0.521 |      0.149 |
+    |  4,096 |     1.112 |      1.122 |  1.261 |         1.407 |  1.373 |      1.126 |
+    |  8,192 |     3.663 |      3.687 |  4.256 |         4.330 |  4.053 |      3.617 |
+    | 16,384 |    13.037 |     13.115 | 13.459 |        13.539 | 13.296 |     13.052 |
+    +--------+-----------+------------+--------+---------------+--------+------------+
+
+Peak memory (MiB)
+
+    +--------+------------------------------------------------+--------------------+
+    | Shape  |                    Theseus                     |      Megatron      |
+    +--------+-----------+------------+-------+---------------+-------+------------+
+    | Tokens | Flex (FA) | FA + graph | cuDNN | cuDNN + graph |    TE | TE + graph |
+    +--------+-----------+------------+-------+---------------+-------+------------+
+    |  1,024 |      24.2 |       24.2 |  48.0 |          48.0 |  32.1 |       32.1 |
+    |  4,096 |      96.8 |       96.8 | 192.0 |         192.0 | 128.5 |      128.5 |
+    |  8,192 |     193.5 |      193.5 | 384.0 |         384.0 | 257.0 |      257.0 |
+    | 16,384 |     387.0 |      387.0 | 514.0 |         514.0 | 515.0 |      515.0 |
+    +--------+-----------+------------+-------+---------------+-------+------------+
+
+With JAX preallocation enabled, the earlier cuDNN peaks were
+32.1, 128.5, 257.0 and 514.0 MiB.
+
+### L40 (Ada)
+
+Median of three runs. The two Flex modes had the same peak memory.
+
+    +--------+--------------+---------------+----------+---------------+-----------+
+    | Tokens | Flex (FA) ms | FA + graph ms | cuDNN ms | Flex (FA) MiB | Auto      |
+    +--------+--------------+---------------+----------+---------------+-----------+
+    |  1,024 |        0.316 |         0.328 |    0.383 |          24.2 | Flex (FA) |
+    |  4,096 |        2.119 |         2.202 |    2.529 |          96.8 | Flex (FA) |
+    |  8,192 |        7.865 |         7.878 |    8.089 |         193.5 | Flex (FA) |
+    | 16,384 |       34.101 |        34.456 |   29.932 |         387.0 | cuDNN     |
+    +--------+--------------+---------------+----------+---------------+-----------+
 
 ## Sliding windows
 
-BF16, batch size 1, 16 query heads, 128 features per head. The window
-includes the current key. KV counts key/value heads. Padded rows use
-240 leading padding tokens.
-Median forward and backward time in ms over 21 runs after warmup,
-excluding projections. Auto names the selected kernel. A dash means
-unmeasured. Flex requires a multiple of 128 tokens, which rules out 4,000.
+The window includes the current key. KV counts key/value heads.
+Pad means 240 leading keys are hidden. A dash means unmeasured.
+Flex needs a multiple of 128 tokens, which rules out 4,000.
+Auto names the forward kernel. An asterisk marks Flex (FA) forward
+with Flex (Triton) backward. All other rows use the same attention
+kernel family in both directions.
 
-    +--------------+--------+--------+----+-----+--------+-------+-------+-------+
-    | GPU          | Tokens | Window | KV | Pad |    XLA | cuDNN |  Flex | Auto  |
-    +--------------+--------+--------+----+-----+--------+-------+-------+-------+
-    | H100 NVL     |  4,000 |    128 | 16 |  no |  4.340 | 0.463 |     - | cuDNN |
-    |              |  4,096 |    128 | 16 |  no |      - | 0.318 | 0.255 | Flex  |
-    |              |  4,096 |    128 | 16 | yes |      - | 1.459 | 0.326 | Flex  |
-    |              |  4,096 |    128 |  4 |  no |      - | 0.335 | 0.256 | Flex  |
-    |              |  4,096 |  1,024 | 16 |  no |      - | 0.538 | 0.519 | Flex  |
-    |              |  8,192 |    128 | 16 |  no |      - | 0.472 | 0.354 | Flex  |
-    +--------------+--------+--------+----+-----+--------+-------+-------+-------+
-    | RTX PRO 6000 |  4,096 |    128 | 16 |  no |  6.888 | 0.520 | 0.359 | Flex  |
-    | Blackwell    |  4,096 |    128 | 16 | yes |  6.876 | 1.913 | 0.358 | Flex  |
-    |              |  4,096 |    128 |  4 |  no |  8.188 | 0.509 | 0.358 | Flex  |
-    |              |  4,096 |  1,024 | 16 |  no |  6.856 | 0.869 | 0.890 | cuDNN |
-    |              |  8,192 |    128 | 16 |  no | 25.848 | 0.889 | 0.660 | Flex  |
-    +--------------+--------+--------+----+-----+--------+-------+-------+-------+
+Time (ms)
+
+    +--------------+--------+--------+----+-----+--------+-------+-------+---------------+
+    | GPU          | Tokens | Window | KV | Pad |    XLA | cuDNN |  Flex | Auto          |
+    +--------------+--------+--------+----+-----+--------+-------+-------+---------------+
+    | H100 NVL     |  4,000 |    128 | 16 |  no |  4.340 | 0.463 |     - | cuDNN         |
+    |              |  4,096 |    128 | 16 |  no |      - | 0.318 | 0.269 | Flex (Mosaic) |
+    |              |  4,096 |    128 | 16 | yes |      - | 1.459 | 0.292 | Flex (Mosaic) |
+    |              |  4,096 |    128 |  4 |  no |      - | 0.335 | 0.257 | Flex (Mosaic) |
+    |              |  4,096 |  1,024 | 16 |  no |      - | 0.538 | 0.465 | Flex (FA)     |
+    |              |  8,192 |    128 | 16 |  no |      - | 0.472 | 0.374 | Flex (Mosaic) |
+    +--------------+--------+--------+----+-----+--------+-------+-------+---------------+
+    | RTX PRO 6000 |  4,096 |    128 | 16 |  no |  6.888 | 0.520 | 0.276 | Flex (FA)     |
+    | Blackwell    |  4,096 |    128 | 16 | yes |  6.876 | 1.913 | 0.309 | Flex (FA)*    |
+    |              |  4,096 |    128 |  4 |  no |  8.188 | 0.509 | 0.291 | Flex (FA)     |
+    |              |  4,096 |  1,024 | 16 |  no |  6.856 | 0.869 | 0.620 | Flex (FA)     |
+    |              |  8,192 |    128 | 16 |  no | 25.848 | 0.889 | 0.605 | Flex (FA)*    |
+    +--------------+--------+--------+----+-----+--------+-------+-------+---------------+
+    | L40 (Ada)    |  4,096 |    128 | 16 |  no |      - | 0.756 | 0.598 | Flex (FA)*    |
+    |              |  4,096 |    128 | 16 | yes |      - | 3.432 | 0.467 | Flex (FA)*    |
+    |              |  4,096 |    128 |  4 |  no |      - | 0.720 | 0.455 | Flex (FA)*    |
+    |              |  4,096 |  1,024 | 16 |  no |      - | 1.403 | 1.127 | Flex (FA)     |
+    |              |  8,192 |    128 | 16 |  no |      - | 1.656 | 1.083 | Flex (FA)*    |
+    +--------------+--------+--------+----+-----+--------+-------+-------+---------------+
+
+## When is cuDNN faster?
+
+We compared Flex (FA) with cuDNN on the same GPU, alternating which ran
+first. Both used the same inputs. Across the three GPUs, full attention
+at 128, 512, 1,024 and 1,536 tokens ran faster with Flex in 47 of 48
+cases. We tried widths 64 and 128 with 4 or 16 KV heads. The median time
+reduction was 15%. The one cuDNN win was under a microsecond.
+
+For long sequences the result depends on the mask and head width.
+These pairs of samples explain each cutoff in section 2b.
+Each pair gives Flex (FA) / cuDNN in ms, with 16 KV heads. The cutoffs
+are estimates. Batch size, head sharing and GPU clocks can move them.
+
+    +--------------+--------+-----+--------+---------------+--------+-----------------+
+    | GPU          | Mask   |   D | Tokens |  Flex / cuDNN | Tokens |    Flex / cuDNN |
+    +--------------+--------+-----+--------+---------------+--------+-----------------+
+    | L40          | full   | 128 |  3,072 | 2.472 / 2.510 |  4,096 |   4.163 / 4.126 |
+    | L40          | full   |  64 |  8,192 | 7.342 / 7.859 | 12,288 | 16.730 / 16.184 |
+    | L40          | causal | 128 |  8,192 | 7.938 / 8.089 | 10,240 | 12.606 / 12.304 |
+    | L40          | causal |  64 | 12,288 | 8.898 / 9.533 | 16,384 | 17.542 / 15.769 |
+    | RTX PRO 6000 | full   | 128 |  4,096 | 2.089 / 2.093 | 16,384 | 26.441 / 25.067 |
+    +--------------+--------+-----+--------+---------------+--------+-----------------+
+
+The 8,192-token L40 causal time here comes from the paired run.
+The main table timed Flex separately with and without graph replay.
+
+Padding changes the result. With 240 leading padding tokens, full
+attention at 4,096 tokens on L40 took 3.664 ms with Flex (FA) and
+5.967 ms with cuDNN. A custom mask can also skip whole tiles in Flex.
+
+Window width also matters. On H100 at 4,096 tokens and 16 KV heads,
+a 128-key window took 0.255 ms with Flex (Mosaic) and 0.294 ms with
+Flex (FA) in a separate comparison. At 1,024 keys the order reversed
+to 0.599 ms and 0.500 ms. On L40 at 128 keys, pairing Flex (FA) forward
+with Flex (Triton) backward took 0.500 ms versus 0.604 ms for two FA
+passes. At 1,024 keys, two FA passes took 1.130 ms versus 1.297 ms
+with Triton backward.
+
+B100, B200 and B300 use Flex (FA) for plain full and causal attention.
+We verified that auto and direct FA4 lower to identical programs on
+SM100 and SM103 targets. We have no timings for those kernels yet.
+The earlier B200 causal result of 2.22 ms for cuDNN versus 3.61 ms
+for Flex (Mosaic) measured a different implementation.
 """  # fmt: skip
 
 import os
@@ -313,6 +479,7 @@ from theseus.model.utils import chip, using_chip
 from .backend import (
     BaseAttentionBackend,
     Builtin,
+    FA4,
     FlexAttention,
     JaxHopper,
     JaxTPU,
@@ -322,16 +489,21 @@ from .backend.base import Inputs
 from .mask import Causal, CausalWindow, Mask
 
 
+#### public functions ####
+
+
 def dwim(inputs: Inputs, backend: str | BaseAttentionBackend = "auto") -> jax.Array:
     """Choose a backend and run attention on this device.
 
-    Build inputs with `Inputs.new(q, k, v, ...)`.
-    Use `Core` to split examples and heads across devices.
+    Build inputs with `Inputs.new(q, k, v, ...)`. Use `Core` to split
+    examples and heads across devices. Automatic selection considers the
+    device, sequence length, head layout and mask. A backend instance
+    requires that exact implementation to support the inputs.
 
     Args:
         inputs: Queries, keys, values, masks and optional score changes.
         backend: A backend instance or name. Choose `auto`, `reference`,
-            `builtin`, `xla`, `cudnn`, `flex`, `tlex`, `jax_hopper`,
+            `builtin`, `xla`, `cudnn`, `flex`, `fa4`, `tlex`, `jax_hopper`,
             `jax_tpu` or `pallas`. Only `auto` reads
             `THESEUS_ATTN_BACKEND`. Unsupported named kernels log a
             warning and use a compatible backend.
@@ -340,7 +512,8 @@ def dwim(inputs: Inputs, backend: str | BaseAttentionBackend = "auto") -> jax.Ar
         Values shaped [batch, queries, query heads, value width].
 
     Raises:
-        RuntimeError: A backend instance requires a different chip.
+        RuntimeError: A backend instance requires a different chip or the
+            direct FlashAttention backend cannot launch on this device.
         ValueError: Unknown backend name or unsupported inputs for an instance.
     """
     if isinstance(backend, BaseAttentionBackend):
@@ -361,18 +534,24 @@ def dwim(inputs: Inputs, backend: str | BaseAttentionBackend = "auto") -> jax.Ar
         requested = "reference"
     mask = inputs.mask
     if requested == "auto" and not pure_jax and isinstance(mask, Mask):
-        if using_chip(*FlexAttention.CHIPS) and FlexAttention.supports(inputs):
-            # A mask subclass can change which keys are visible. Only exact
-            # built-ins match cuDNN. Check padding without reading the array.
-            cudnn_masks = (
-                (Mask, Causal) if using_chip(*FlexAttention.TCGEN05_CHIPS) else (Mask,)
-            )
-            if (
-                inputs.padding_mask is None
-                and inputs.modification is None
-                and type(mask) in cudnn_masks
-            ):
-                return Builtin(parent=None).compute(inputs)
+        if using_chip(
+            *FlexAttention.MOSAIC_CHIPS, *FlexAttention.AUTO_TRITON_CHIPS
+        ) and FlexAttention.supports(inputs):
+            batch, length, kv_heads, width = inputs.k.shape
+            ada = using_chip("ada6000", "l40", "l40s")
+            rtx = using_chip("b6000")
+            # Only exact built-ins match cuDNN. A subclass can change
+            # visibility, and padding can change on every call.
+            if inputs.padding_mask is None and inputs.modification is None:
+                if ada:
+                    full_min = 4096 if width == 128 else 12288
+                    causal_min = 10240 if width == 128 else 16384
+                    if (type(mask) is Mask and length >= full_min) or (
+                        type(mask) is Causal and length >= causal_min
+                    ):
+                        return Builtin(parent=None).compute(inputs)
+                if rtx and type(mask) is Mask and width == 128 and length >= 16384:
+                    return Builtin(parent=None).compute(inputs)
 
             flex = (
                 configure(FlexAttention, parent=None)
@@ -381,38 +560,31 @@ def dwim(inputs: Inputs, backend: str | BaseAttentionBackend = "auto") -> jax.Ar
             )
             # Each KV head owns its gradients, even when many query heads
             # share it. Count its query-key pairs once on this device.
-            batch, length, kv_heads, width = inputs.k.shape
             kv_tokens = batch * kv_heads * length
             large_modifier = (
                 inputs.modification is not None
                 and kv_tokens >= flex.auto_triton_min_kv_tokens
                 and kv_tokens * length >= flex.auto_triton_min_kv_pairs
             )
-            # On Ada, Flex avoids the dense padding bias. Short grouped
-            # calls have too few independent KV tiles to beat cuDNN.
-            padded_causal = (
-                type(mask) is Causal
-                and inputs.padding_mask is not None
-                and inputs.modification is None
-                and using_chip("ada6000", "l40", "l40s")
-                and (
-                    inputs.q.shape[2] == kv_heads
-                    or length >= (2048 if width == 64 else 4096)
-                )
-            )
-            narrow_window = (
-                type(mask) is CausalWindow
-                and mask.window <= 128
-                and inputs.modification is None
-                and using_chip("b6000")
-            )
             if (
                 using_chip(*flex.MOSAIC_CHIPS)
+                or ((ada or rtx) and inputs.modification is None)
                 or large_modifier
-                or padded_causal
-                or narrow_window
             ):
                 return flex.compute(inputs)
+        elif (
+            inputs.modification is not None
+            and using_chip(
+                *FlexAttention.MOSAIC_CHIPS, *FlexAttention.AUTO_TRITON_CHIPS
+            )
+            and FlexAttention.supports(inputs._replace(modification=None))
+        ):
+            BaseAttentionBackend.log_fallback(
+                "flex",
+                "a modifier parameter is not scalar",
+                "dense JAX",
+                note="Memory use grows quadratically with sequence length.",
+            )
         elif using_chip(*JaxTPU.CHIPS):
             use_tlex = using_chip(*Tlex.CHIPS)
             backend_type = Tlex if use_tlex else JaxTPU
@@ -461,6 +633,8 @@ def dwim(inputs: Inputs, backend: str | BaseAttentionBackend = "auto") -> jax.Ar
         candidates = (JaxTPU,)
     elif requested == "jax_hopper":
         candidates = (JaxHopper,)
+    elif requested == "fa4":
+        candidates = (FA4,)
     elif requested == "flex":
         candidates = (FlexAttention,)
     elif requested == "tlex":
@@ -470,15 +644,15 @@ def dwim(inputs: Inputs, backend: str | BaseAttentionBackend = "auto") -> jax.Ar
 
     candidate = next((cls for cls in candidates if using_chip(*cls.CHIPS)), None)
     if pure_jax:
-        BaseAttentionBackend.warn_fallback(
-            requested, "THESEUS_PURE_JAX=1 disables Pallas kernels"
+        BaseAttentionBackend.log_fallback(
+            requested, "THESEUS_PURE_JAX=1 disables Pallas and CuTe kernels"
         )
     elif candidate is None:
-        BaseAttentionBackend.warn_fallback(
+        BaseAttentionBackend.log_fallback(
             requested, "this kernel does not support the current chip"
         )
     elif not candidate.supports(inputs):
-        BaseAttentionBackend.warn_fallback(
+        BaseAttentionBackend.log_fallback(
             requested,
             f"unsupported {inputs.dtype} attention with {type(inputs.mask).__name__}, "
             f"lengths {inputs.q.shape[1]}/{inputs.k.shape[1]} and head widths "

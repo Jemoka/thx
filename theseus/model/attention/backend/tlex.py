@@ -203,7 +203,7 @@ class Tlex(JaxTPU):
         else:
             self.log_selection("tlex (score modifier)")
             return self._compute_modified_attention(inputs)
-        self.warn_fallback(self.NAME, reason)
+        self.log_fallback(self.NAME, reason)
         return Builtin.compute(self, inputs)
 
     @staticmethod

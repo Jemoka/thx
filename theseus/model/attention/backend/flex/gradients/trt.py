@@ -28,15 +28,26 @@ if TYPE_CHECKING:
     from .base import ModifierVJP
 
 
+#### public classes ####
+
+
 @dataclass(frozen=True)
 class Triton:
-    """Run the query and key tiles with the requested compiler settings."""
+    """Compute attention and its gradients with Triton on one GPU.
+
+    Attributes:
+        tiles: Tile dimensions, warp count and pipeline depth.
+        interpret: Execute the same tile loops in the JAX interpreter
+            for tests without a compatible GPU.
+    """
 
     tiles: GradientTiles
     interpret: bool = False
 
+    #### public methods ####
+
     @staticmethod
-    def _launch_grid(
+    def launch_grid(
         k: jax.Array,
         tiles: TileList,
         heads: int,
@@ -55,6 +66,17 @@ class Triton:
         one example together. Otherwise, run neighboring tiles of a head
         together to reuse the same keys. Backward also reads gradients,
         so prefer this order when the batch exceeds L2.
+
+        Args:
+            k: Keys shaped [batch, tokens, key heads, features].
+            tiles: Traversal for the fixed query or key tile.
+            heads: Number of heads processed by this kernel on this device.
+            modifier: Optional changes to the scores and their derivatives.
+            backward: True for a gradient kernel that also reads dY.
+
+        Returns:
+            The three grid dimensions and the axis numbers that select a
+            tile, batch item and head, respectively.
         """
         batch, length, kv_heads, width = k.shape
         row_tiles = length // tiles.rows
@@ -119,12 +141,14 @@ class Triton:
         width = self.tiles.width
         rows = width if length % (2 * width) else 2 * width
         keys = TileList.new(mask, length, query_heads, rows, width // 2)
+        if padding_mask is not None and modifier is None:
+            keys = keys.padded(padding_mask, heads)
         logsum = (
             jax.ShapeDtypeStruct((batch, heads, length), jnp.float32)  # type: ignore[no-untyped-call]
             if save_normalizer
             else None
         )
-        grid, axes = self._launch_grid(k, keys, heads, modifier, backward=False)
+        grid, axes = self.launch_grid(k, keys, heads, modifier, backward=False)
         kernel = pl.pallas_call(
             partial(self._attention, mask=mask, axes=axes),
             name="attention",
@@ -193,8 +217,11 @@ class Triton:
         queries = TileList.new(
             mask, t, query_heads, tiles.width, tiles.width, transpose=True
         )
-        query_grid, query_axes = self._launch_grid(k, keys, h, modifier, backward=True)
-        key_grid, key_axes = self._launch_grid(
+        if padding_mask is not None and modifier is None:
+            keys = keys.padded(padding_mask, h)
+            queries = queries.padded(padding_mask, h, transpose=True)
+        query_grid, query_axes = self.launch_grid(k, keys, h, modifier, backward=True)
+        key_grid, key_axes = self.launch_grid(
             k, queries, k.shape[2], modifier, backward=True
         )
         dq, dq_extra = pl.pallas_call(
@@ -222,6 +249,27 @@ class Triton:
         if modifier is not None:
             return dq, dk, dv, modifier.reduce(dq_extra, dk_extra)
         return dq, dk, dv
+
+    @staticmethod
+    def tile_probabilities(
+        scores: jax.Array, visible: jax.Array, normalizer: jax.Array, width: int
+    ) -> jax.Array:
+        """Recover the softmax probabilities of one score tile.
+
+        Args:
+            scores: Query-key dot products before scaling.
+            visible: Boolean tile. False assigns zero probability.
+            normalizer: Base-two logarithm of each query's denominator
+                over all visible keys, saved during the forward pass.
+            width: Number of features in one query or key vector.
+
+        Returns:
+            Float32 probabilities with the same shape as scores.
+        """
+        scaled = scores * (math.log2(math.e) / math.sqrt(width))
+        return jnp.exp2(jnp.where(visible, scaled - normalizer[:, None], -jnp.inf))
+
+    #### private methods ####
 
     @staticmethod
     def _attention(
@@ -254,7 +302,7 @@ class Triton:
             if by_query:
                 tokens = jax.tree.map(lambda x: x[batch, rows], features)
         i = tile * tiles.rows + jnp.arange(tiles.rows)
-        start, stop = tiles.bounds(head, tile * tiles.rows)
+        start, stop = tiles.batch_bounds(batch, head, tile, tile * tiles.rows)
 
         def accumulate(
             position: jax.Array,
@@ -263,6 +311,7 @@ class Triton:
             masked: bool = True,
             prefetch: bool | None = None,
         ) -> Any:
+            """Add a visible key tile to the running softmax and value sum."""
             index = tiles.tile_number(position)
             columns = pl.ds(index * tiles.columns, tiles.columns)
             keys = k[batch, columns, group, :]
@@ -318,14 +367,6 @@ class Triton:
             )
 
     @staticmethod
-    def _probabilities(
-        scores: jax.Array, visible: jax.Array, normalizer: jax.Array, width: int
-    ) -> jax.Array:
-        """Normalize in FP32 before casting either score gradient to the operand dtype."""
-        scaled = scores * (math.log2(math.e) / math.sqrt(width))
-        return jnp.exp2(jnp.where(visible, scaled - normalizer[:, None], -jnp.inf))
-
-    @staticmethod
     def _query_gradient(
         q: Any,
         k: Any,
@@ -353,12 +394,13 @@ class Triton:
         correction = delta[batch, rows, head]
         normalizer = log_normalizer[batch, head, rows]
         i = tile * tiles.rows + jnp.arange(tiles.rows)
-        start, stop = tiles.square_bounds(head, tile)
+        start, stop = tiles.batch_bounds(batch, head, tile)
         center_gradients = modifier is not None and bool(
             jax.tree.leaves(modifier.modification)
         )
 
         def accumulate(position: jax.Array, state: Any) -> Any:
+            """Add one key tile's contribution to the query gradients."""
             index = tiles.tile_number(position)
             columns = pl.ds(index * tiles.rows, tiles.rows)
             keys = k[batch, columns, group, :]
@@ -372,7 +414,7 @@ class Triton:
             visible = tiles.visibility(mask, i[:, None], j[None, :], head, valid)
             dquery, sums = state
             if modifier is None:
-                weights = Triton._probabilities(
+                weights = Triton.tile_probabilities(
                     triton.dot(query, keys.T), visible, normalizer, width
                 )
                 ds = weights * (triton.dot(grad, values.T) - correction[:, None])
@@ -452,11 +494,13 @@ class Triton:
         def accumulate_head(
             head: jax.Array, gradients: tuple[jax.Array, jax.Array, Any]
         ) -> tuple[jax.Array, jax.Array, Any]:
-            start, stop = tiles.square_bounds(head, tile)
+            """Add all queries on one head that can read the current key tile."""
+            start, stop = tiles.batch_bounds(batch, head, tile)
 
             def accumulate(
                 position: jax.Array, state: tuple[jax.Array, jax.Array, Any]
             ) -> tuple[jax.Array, jax.Array, Any]:
+                """Add a query tile's contribution to the key and value gradients."""
                 dk_tile, dv_tile, sums = state
                 index = tiles.tile_number(position)
                 rows = pl.ds(index * tiles.rows, tiles.rows)
@@ -467,7 +511,7 @@ class Triton:
                 i = index * tiles.rows + jnp.arange(tiles.rows)
                 visible = tiles.visibility(mask, i[:, None], j[None, :], head, valid)
                 if modifier is None:
-                    weights = Triton._probabilities(
+                    weights = Triton.tile_probabilities(
                         triton.dot(query, keys.T), visible, normalizer, width
                     )
                     ds = weights * (triton.dot(grad, values.T) - correction[:, None])

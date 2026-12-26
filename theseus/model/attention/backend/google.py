@@ -157,14 +157,14 @@ class JaxHopper(TiledAttention):
             or q.shape[1] % (self.compute_wgs_bwd * sizes.block_q_dq)
             or k.shape[1] % (self.compute_wgs_bwd * sizes.block_kv_dkv)
         ):
-            self.warn_fallback(
+            self.log_fallback(
                 "jax_hopper", "the Mosaic tile or warp group settings do not fit"
             )
             return super().compute(inputs)
         try:
             from jax.experimental.pallas.ops.gpu import attention_mgpu
         except ImportError:
-            self.warn_fallback("jax_hopper", "JAX Mosaic attention is unavailable")
+            self.log_fallback("jax_hopper", "JAX Mosaic attention is unavailable")
             return super().compute(inputs)
         config = attention_mgpu.TuningConfig(
             **sizes._asdict(),
@@ -282,7 +282,7 @@ class JaxTPU(TiledAttention):
         assert isinstance(inputs.mask, Mask)
         sizes = self._splash_block_sizes(inputs.q.shape[1], inputs.mask)
         if sizes is None:
-            self.warn_fallback(self.NAME, "the Splash tile settings do not fit")
+            self.log_fallback(self.NAME, "the Splash tile settings do not fit")
             return super().compute(inputs)
         self.log_selection(self.NAME)
         return self._compute_splash_attention(inputs, sizes)

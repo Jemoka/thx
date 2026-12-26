@@ -1,0 +1,153 @@
+# Let the SM80 and SM120 gradient loop visit full and partial query tiles.
+--- a/theseus/model/attention/backend/fa4/vendor/flash_bwd.py
++++ b/theseus/model/attention/backend/fa4/vendor/flash_bwd.py
+@@ -53,6 +53,7 @@
+         V_in_regs: bool = False,
+         score_mod: cutlass.Constexpr | None = None,
+         score_mod_bwd: cutlass.Constexpr | None = None,
++        mask_mod: cutlass.Constexpr | None = None,
+     ):
+         """Initializes the configuration for a flash attention v2 kernel.
+
+@@ -101,6 +102,7 @@
+         self.share_QV_smem = V_in_regs
+         self.score_mod = score_mod
+         self.score_mod_bwd = score_mod_bwd
++        self.mask_mod = mask_mod
+
+     @staticmethod
+     def can_implement(
+@@ -482,6 +484,7 @@
+             SharedStorage,
+             tile_sched_params,
+             TileScheduler,
++            blocksparse_tensors,
+             aux_data,
+         ).launch(
+             grid=grid_dim,
+@@ -529,6 +532,7 @@
+         SharedStorage: cutlass.Constexpr,
+         tile_sched_params: ParamsBase,
+         TileScheduler: cutlass.Constexpr[Callable],
++        blocksparse_tensors: Optional[BlockSparseTensors],
+         aux_data: AuxData = AuxData(),
+     ):
+         # Thread index, block index
+@@ -562,7 +566,19 @@
+                 window_size_right,
+             )
+             m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
+-            # TODO: return early if m_block_max == 0
++            # Each KV tile visits partial Q tiles first, then full Q tiles.
++            masked_count = Int32(0)
++            masked_indices = None
++            m_indices = None
++            if cutlass.const_expr(blocksparse_tensors is not None):
++                m_block_min = Int32(0)
++                m_block_max = blocksparse_tensors.full_block_cnt[batch_idx, head_idx, n_block]
++                m_indices = blocksparse_tensors.full_block_idx[batch_idx, head_idx, n_block, None]
++                if cutlass.const_expr(self.mask_mod is not None):
++                    masked_count = blocksparse_tensors.mask_block_cnt[batch_idx, head_idx, n_block]
++                    masked_indices = blocksparse_tensors.mask_block_idx[batch_idx, head_idx, n_block, None]
++                    m_block_max += masked_count
++            query_tile = partial(self.query_tile, m_indices, masked_indices, masked_count)
+
+             # ///////////////////////////////////////////////////////////////////////////////
+             # Get the appropriate tiles for this thread block.
+@@ -795,7 +811,7 @@
+                 self.compute_one_m_block, mma_params=mma_params,
+                 smem_copy_params=smem_copy_params, gmem_copy_params=gmem_copy_params,
+                 load_Q_LSE=load_Q_LSE, load_dO_dPsum=load_dO_dPsum,
+-                m_block_max=m_block_max,
++                m_block_max=m_block_max, query_tile=query_tile, masked_count=masked_count,
+                 softmax_scale=softmax_scale,
+                 softmax_scale_log2=softmax_scale_log2,
+                 aux_data=aux_data,
+@@ -827,11 +843,11 @@
+                 for stage in cutlass.range_constexpr(self.num_stages_Q):
+                     if cutlass.const_expr(self.num_stages_Q == 1 or stage < self.num_stages_Q - 1):
+                         if stage == 0 or m_block + stage < m_block_max:
+-                            load_Q_LSE(m_block + stage, smem_pipe_write_q=stage)
++                            load_Q_LSE(query_tile(m_block + stage), smem_pipe_write_q=stage)
+                         cute.arch.cp_async_commit_group()
+                     if cutlass.const_expr(stage < self.num_stages_dO):
+                         if stage == 0 or m_block + stage < m_block_max:
+-                            load_dO_dPsum(m_block + stage, smem_pipe_write_q=stage)
++                            load_dO_dPsum(query_tile(m_block + stage), smem_pipe_write_q=stage)
+                         cute.arch.cp_async_commit_group()
+
+                 # ///////////////////////////////////////////////////////////////////////////////
+@@ -880,6 +896,26 @@
+             )
+
+     @cute.jit
++    def query_tile(
++        self,
++        indices: Optional[cute.Tensor],
++        masked_indices: Optional[cute.Tensor],
++        masked_count: cutlass.Int32,
++        position: cutlass.Int32,
++    ):
++        """Map a pipeline position to its query tile in the original sequence."""
++        if cutlass.const_expr(masked_indices is not None):
++            tile = Int32(0)
++            if position < masked_count:
++                tile = masked_indices[position]
++            else:
++                tile = indices[position - masked_count]
++            return tile
++        if cutlass.const_expr(indices is not None):
++            return indices[position]
++        return position
++
++    @cute.jit
+     def compute_one_m_block(
+         self,
+         m_block: cutlass.Int32,
+@@ -893,6 +929,8 @@
+         load_Q_LSE: Callable,
+         load_dO_dPsum: Callable,
+         m_block_max: cutlass.Int32,
++        query_tile: Callable,
++        masked_count: cutlass.Int32,
+         softmax_scale: cutlass.Float32,
+         softmax_scale_log2: cutlass.Float32,
+         aux_data: AuxData = AuxData(),
+@@ -901,12 +939,12 @@
+         def load_Q_next():
+             m_block_next = m_block + (self.num_stages_Q - 1 if cutlass.const_expr(self.num_stages_Q > 1) else 1)
+             if m_block_next < m_block_max:
+-                load_Q_LSE(m_block_next, smem_pipe_write_q)
++                load_Q_LSE(query_tile(m_block_next), smem_pipe_write_q)
+             cute.arch.cp_async_commit_group()
+
+         def load_dO_next():
+             if m_block + self.num_stages_dO < m_block_max:
+-                load_dO_dPsum(m_block + self.num_stages_dO, smem_pipe_write_do)
++                load_dO_dPsum(query_tile(m_block + self.num_stages_dO), smem_pipe_write_do)
+             cute.arch.cp_async_commit_group()
+
+         # MMA S
+@@ -946,8 +984,11 @@
+                         aux_data,
+                     )
+                 )
+-        if cutlass.const_expr(mask_fn is not None):
+-            mask_fn(acc_S, m_block=m_block)
++        if cutlass.const_expr(self.mask_mod is not None):
++            if m_block < masked_count:
++                mask_fn(acc_S, m_block=query_tile(m_block), mask_mod=self.mask_mod, aux_data=aux_data)
++        elif cutlass.const_expr(mask_fn is not None):
++            mask_fn(acc_S, m_block=query_tile(m_block))
+         bidx = 0
+         # if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == bidx: cute.print_tensor(acc_S_mn)
+         # if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == 1: cute.print_tensor(tLSErLSE)
+@@ -1038,7 +1079,7 @@
+             )
+             # ((1, 1), num_elements)
+             acc_dQ_atomic = gmem_copy_params.gmem_thr_copy_dQaccum.retile(acc_dQ)
+-            tdQgdQaccum_atomic = gmem_copy_params.tdQgdQaccum[None, None, m_block]
++            tdQgdQaccum_atomic = gmem_copy_params.tdQgdQaccum[None, None, query_tile(m_block)]
+             assert cute.size(acc_dQ_atomic) == cute.size(tdQgdQaccum_atomic)
+             for i in cutlass.range(cute.size(acc_dQ_atomic), unroll_full=True):
+                 utils.atomic_add_fp32(acc_dQ_atomic[i], utils.elem_pointer(tdQgdQaccum_atomic, i))

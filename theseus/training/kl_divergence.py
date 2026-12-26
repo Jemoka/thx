@@ -160,12 +160,13 @@ class KLDivergenceTrainer(BaseTrainer[C, M], Generic[C, M]):
         host proceeds to use the new reference.
         """
         multihost_utils.sync_global_devices("kl_snapshot:start")
-        # .astype on sharded arrays preserves sharding; each host only
-        # touches its local shards, so no full-param materialisation.
-        new_base = jax.tree_util.tree_map(
-            lambda x: x.astype(jnp.bfloat16), self.state.params
+        # The next training step expects the same layout as the old reference.
+        state = type_cast(KLDivergenceTrainState, self.state)
+        snapshot = jax.jit(
+            lambda params: jax.tree.map(lambda x: x.astype(jnp.bfloat16), params),
+            out_shardings=jax.tree.map(lambda x: x.format, state.base),
         )
-        self.state = self.state.replace(base=new_base)
+        self.state = state.replace(base=snapshot(state.params))
         multihost_utils.sync_global_devices("kl_snapshot:end")
         if self.main_process():
             logger.info("KL | reference policy snapshot taken")

@@ -129,14 +129,13 @@ def test_updates_match_replicated_ddp(trainer_factory, optimizer, tp, zero, fsdp
         "y": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
         "padding_mask": np.ones((2, 4, 8), dtype=np.int32),
     }
-    runs = [
-        (
-            t,
-            t._make_train_step(),
-            jax.device_put(host, NamedSharding(t.mesh, P(None, Axis.BATCH, None))),
-        )
-        for t in (baseline, trainer)
-    ]
+    runs = []
+    for t in (baseline, trainer):
+        batch = jax.device_put(host, NamedSharding(t.mesh, P(None, Axis.BATCH, None)))
+        t.dropout_key = jax.random.PRNGKey(9)
+        t.accumulate_steps = 2
+        step = t._make_train_step(batch if t is trainer else None)
+        runs.append((t, step, batch))
     for current, step, batch in runs:
         # Forward is rematerialized independently of the model architecture.
         assert "remat2" in str(

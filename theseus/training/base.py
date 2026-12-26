@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 from jax import random as jax_random
 from jax.experimental import multihost_utils
+from jax.experimental.layout import Format, Layout
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 import flax
@@ -928,7 +929,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 sharding=self.sharding_context,
                 fsdp=self.spec.topology.shard.fsdp,
             ),
-            in_shardings=(self.state_sharding, data_shard),
+            in_shardings=(jax.tree.map(lambda x: x.format, self.state), data_shard),
             # Process zero writes the complete artifact from one local replica.
             out_shardings=(None, None, None, replicated),
         )
@@ -968,6 +969,9 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
 
     def _make_train_step(
         self,
+        # --- for tracing Batch for layout
+        # v
+        batch: PyTree[jax.Array] | None = None,
     ) -> Callable[
         [
             train_state.TrainState,
@@ -986,16 +990,34 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             fsdp=self.spec.topology.shard.fsdp,
             activation_checkpointing=self.spec.topology.shard.activation_checkpointing,
         )
+
         # Subclasses can use aux from super().train_step() to update state
         # such as MoE router biases. The loop drops aux inside jit so XLA
         # can prune any values the subclass didn't use.
-        train_step = jax.jit(
-            lambda *args: step(*args)[:-1],
-            in_shardings=(self.state_sharding, data_shard, None, None),
-            out_shardings=(self.state_sharding, None, None, None),
-            donate_argnums=(0,),
+        def compile_step(formats: train_state.TrainState) -> jax.stages.Wrapped:
+            return jax.jit(
+                lambda *args: step(*args)[:-1],
+                in_shardings=(formats, data_shard, None, None),
+                out_shardings=(formats, None, None, None),
+                donate_argnums=(0,),
+            )
+
+        if batch is None:
+            return compile_step(self.state_sharding)
+
+        # Let XLA choose how each shard is stored using the first real batch.
+        # Only the state is abstract because its arrays already have layouts.
+        auto = jax.tree.map(lambda s: Format(Layout.AUTO, s), self.state_sharding)
+        plan = (
+            compile_step(auto)
+            .lower(self.state_template, batch, self.dropout_key, self.accumulate_steps)
+            .compile()
         )
-        return train_step
+        formats = plan.input_formats[0][0]  # select the state's entire intended format
+        self.state = jax.device_put(
+            self.state, formats, donate=True
+        )  # reorder state now knowing what thing should look like
+        return compile_step(formats)
 
     def finish(self) -> None:
         profiler = getattr(self, "_profiler", None)
@@ -1067,15 +1089,12 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         if self.main_process():
             logger.info("BEGIN TRAINING")
 
-        train_step = self._make_train_step()
-        state_type = type(self.state)
+        train_step = valid_step = None
         report_time = self.__dict__.get("_mfu_started")
         report_tokens = (
             int(self.state.step) * self.args.batch_size * self.args.block_size
         )
         mfu_work: float | None = 0.0
-        if self.args.validate:
-            valid_step = self._make_valid_step()
 
         # Resume after the last completed optimizer step.
         for step in range(int(self.state.step) + 1, self.total_steps + 1):
@@ -1083,12 +1102,14 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             batch = self._to_global(self._reshape_batch(self.batch()))
             logger.debug("DATA | {} | PLACED", step)
 
-            if type(self.state) is not state_type:
-                train_step = self._make_train_step()
+            # why are we making the first train step here?
+            # well this is because training step uses the information
+            # about the current batch to perform automatic layout information
+            # and we don't want to waste a perfectly good batch (even if deterministic)
+            if train_step is None:
+                train_step = self._make_train_step(batch)
                 if self.args.validate:
                     valid_step = self._make_valid_step()
-                state_type = type(self.state)
-                self.mfu()
 
             self.dropout_key, subkey = jax_random.split(self.dropout_key)
             with (
@@ -1171,7 +1192,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     for analysis in self.analyses:
                         analysis.run()
 
-                if self.args.validate:
+                if valid_step is not None:
                     _, metrics = valid_step(self.state, step=step)
                     val_metrics.update(metrics)
 

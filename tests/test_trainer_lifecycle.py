@@ -5,6 +5,7 @@ import json
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.layout import Format, Layout
 import numpy as np
 import pytest
 from omegaconf import OmegaConf
@@ -53,7 +54,17 @@ def test_specialized_trainer_checkpoint_lifecycle(tmp_path, trainer_type, state_
             grads=jax.tree.map(jnp.ones_like, state.params)
         ))(trainer.state)
         if trainer_type is KLDivergenceTrainer:
+            # Exercise a layout that the default CPU compiler rarely chooses.
+            formats = jax.tree.map(
+                lambda x: Format(Layout((1, 0)), x.sharding) if x.ndim == 2 else x.format,
+                trainer.state.base,
+            )
+            trainer.state = trainer.state.replace(
+                base=jax.device_put(trainer.state.base, formats)
+            )
+            placed = jax.tree.map(lambda x: x.format, trainer.state.base)
             trainer._snapshot_reference()
+            assert jax.tree.map(lambda x: x.format, trainer.state.base) == placed
             trainer.state = trainer.state.replace(beta=jnp.asarray(trainer.kl_config.beta, dtype=jnp.float32))
         assert isinstance(trainer.state, state_type)
         trainer.checkpoint()

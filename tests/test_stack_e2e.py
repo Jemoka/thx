@@ -52,6 +52,9 @@ class TinyModel(Module):
             dtype=self._activation_dtype,
             param_dtype=self._param_dtype,
         )(hidden)
+        self.sow("aux", "tokens", x)
+        self.sow("intermediates", "tokens", x)
+        self.sow("plots", "positions", jnp.arange(x.shape[1]))
         if self.extra_mlp:
             logits = logits + nn.Dense(
                 features=4,
@@ -93,11 +96,14 @@ class TinyTrainer(BaseTrainer[TinyTrainerConfig, TinyModel]):
         del spec
 
     def batch(self, slice: str = "train") -> PyTree[np.ndarray]:
-        del slice
+        tokens = [[0, 1, 2, 3]]
+        if slice == "val":
+            tokens.insert(0, [3, 2, 1, 0])
+        x = np.asarray(tokens, dtype=np.int32)
         return {
-            "x": np.asarray([[0, 1, 2, 3]], dtype=np.int32),
-            "y": np.asarray([[1, 2, 3, 0]], dtype=np.int32),
-            "padding_mask": np.ones((1, 4), dtype=np.bool_),
+            "x": x,
+            "y": np.roll(x, -1, axis=1),
+            "padding_mask": np.ones_like(x, dtype=np.bool_),
         }
 
 
@@ -204,7 +210,13 @@ def test_x_stack_trains_evaluates_checkpoints_and_restores(
     blob = row["blob"]
     assert isinstance(blob, Path)
     record = record_row["payload"][0]
-    assert record == {"intermediates": {}, "plots": {}}
+    assert set(record) == {"intermediates", "plots", "aux"}
+    # Flax serializes the tuple of sown values with string indices.
+    np.testing.assert_array_equal(
+        record["aux"]["tokens"]["0"], [[[3, 2, 1, 0]], [[0, 1, 2, 3]]]
+    )
+    np.testing.assert_array_equal(record["intermediates"]["tokens"]["0"], [[0, 1, 2, 3]])
+    np.testing.assert_array_equal(record["plots"]["positions"]["0"], [0, 1, 2, 3])
 
     restored, restored_cfg = RestoreableJob.from_node(
         final,

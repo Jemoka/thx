@@ -17,7 +17,7 @@ def scalar_metadata(collection: Mapping[str, Any]) -> Dict[str, jax.Array]:
     flattened = flatten_dict(collection)  # type: ignore[no-untyped-call]
     for path, emitted in flattened.items():
         name = "/".join(path)
-        if name in ("intermediates", "plots"):
+        if name in ("aux", "intermediates", "plots"):
             raise ValueError(f"Scalar metric name {name!r} is reserved")
         if name in metadata:
             raise ValueError(f"Scalar metric name {name!r} is ambiguous")

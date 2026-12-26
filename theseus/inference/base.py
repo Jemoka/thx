@@ -331,9 +331,6 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         """
         x, y, padding_mask = batch  # (B, T)
 
-        if hasattr(state, "merge_params"):
-            params = state.merge_params(params)
-
         dropout_key = None
         if not deterministic and key is not None:
             _, dropout_key = jax_random.split(key)

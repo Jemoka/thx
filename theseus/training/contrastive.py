@@ -89,35 +89,25 @@ class ContrastiveTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
             kwargs["rngs"] = {"dropout": dropout_key}
 
         # compute logprobs for pos and neg using the policy parameters
-        if intermediates:
-            kwargs["mutable"] = ["intermediates"]
-
-        result_pos = cstate.apply_fn(
+        mutable = ["scalars", "aux"] + (
+            ["intermediates", "plots"] if intermediates else []
+        )
+        (_, loss_pos), mutated_pos = cstate.apply_fn(
             {"params": params},
             pos[:, :-1],
             pos[:, 1:],
             padding_mask=padding_mask_pos[:, :-1],
+            mutable=mutable,
             **kwargs,
         )
-        result_neg = cstate.apply_fn(
+        (_, loss_neg), mutated_neg = cstate.apply_fn(
             {"params": params},
             neg[:, :-1],
             neg[:, 1:],
             padding_mask=padding_mask_neg[:, :-1],
+            mutable=mutable,
             **kwargs,
         )
-
-        intermediates_meta: Dict[str, Any] = {}
-        if intermediates:
-            (logits, loss_pos), mutated_pos = result_pos
-            (_, loss_neg), mutated_neg = result_neg
-            intermediates_meta = {
-                "pos": dict(mutated_pos.get("intermediates", {})),
-                "neg": dict(mutated_neg.get("intermediates", {})),
-            }
-        else:
-            (logits, loss_pos) = result_pos
-            (_, loss_neg) = result_neg
 
         # compute baseline loss
         (_, loss_base_pos) = cstate.apply_fn(
@@ -175,8 +165,17 @@ class ContrastiveTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
             "policy/nll_rejected": loss_neg,
             "ref/nll_chosen": loss_base_pos,
             "ref/nll_rejected": loss_base_neg,
-            **intermediates_meta,
+            "aux": {
+                "pos": mutated_pos.get("aux", {}),
+                "neg": mutated_neg.get("aux", {}),
+            },
         }
+        if intermediates:
+            for name in ("intermediates", "plots"):
+                metrics[name] = {
+                    "pos": mutated_pos.get(name, {}),
+                    "neg": mutated_neg.get(name, {}),
+                }
 
         return logits, loss, metrics
 

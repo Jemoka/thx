@@ -1,7 +1,8 @@
 """Small multi-device correctness tests; run with JAX_NUM_CPU_DEVICES=4."""
 
-from types import SimpleNamespace
 from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import flax.linen as nn
 from flax.core import meta
@@ -353,11 +354,47 @@ def test_validation_uses_trainer_sharding_context(trainer_factory, policy):
     assert_values(results[1], results[0])
 
 
+def test_train_step_keeps_each_aux_emission_until_the_trainer_consumes_it(trainer_factory):
+    class AuxiliaryModel(TinyModel):
+        @nn.compact
+        def __call__(self, x, y=None, padding_mask=None, deterministic=False):
+            self.sow("aux", "tokens", x)
+            self.sow("aux", "tokens", x + 1)
+            self.sow("scalars", "first", x[0, 0])
+            return super().__call__(x, y, padding_mask, deterministic)
+
+    class AuxiliaryTrainer(BaseTrainer):
+        @classmethod
+        def train_step(cls, *args, **kwargs):
+            state, loss, scalars, norm, aux = super().train_step(*args, **kwargs)
+            first, second = aux["tokens"]
+            scalars["total"] = first.sum() + second.sum()
+            scalars["first_emission"] = first[0, 0, 0]
+            return state, loss, scalars, norm, aux
+
+    trainer = trainer_factory(
+        ShardingPolicy(tp=2, fsdp=True), model=AuxiliaryModel(), kind=AuxiliaryTrainer
+    )
+    x = np.arange(96, dtype=np.float32).reshape(3, 4, 8)
+    batch = {"x": x, "y": x, "padding_mask": np.ones_like(x, dtype=np.int32)}
+    _, _, scalars, _ = trainer._make_train_step()(
+        trainer.state, batch, jax.random.PRNGKey(9), 3
+    )
+    assert scalars == {
+        "first": x[-1, 0, 0],
+        "first_emission": x[0, 0, 0],
+        "total": x.sum() + (x + 1).sum(),
+    }
+
+
 @pytest.mark.parametrize("microbatches", [1, 5, 512])
-def test_validation_retains_last_diagnostics_without_stacking(trainer_factory, microbatches):
+def test_validation_stacks_aux_and_saves_final_diagnostics(trainer_factory, microbatches):
     class DiagnosticModel(TinyModel):
         @nn.compact
         def __call__(self, x, y=None, padding_mask=None, deterministic=False):
+            self.sow("scalars", "first", x[0, 0])
+            self.sow("aux", "tokens", x)
+            self.sow("intermediates", "tokens", x)
             self.sow("plots", "pairwise", x[0][:, None] * x[0][None, :])
             return super().__call__(x, y, padding_mask, deterministic)
 
@@ -368,14 +405,30 @@ def test_validation_retains_last_diagnostics_without_stacking(trainer_factory, m
     host = {"x": x, "y": np.full_like(x, 0.2), "padding_mask": mask}
     batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
     validate = partial(trainer.val_step, sharding=trainer.sharding_context)
-    loss_sum, count, diagnostics = jax.jit(validate)(trainer.state, batch)
+    loss_sum, count, scalars, meta = jax.jit(validate)(trainer.state, batch)
+    assert scalars == {"first": x[-1, 0, 0]}
+    assert set(meta) == {"intermediates", "plots", "aux"}
+    np.testing.assert_array_equal(meta["intermediates"]["tokens"][0], x[-1])
+    np.testing.assert_array_equal(meta["aux"]["tokens"][0], x)
     kernel = np.asarray(trainer.state.params["kernel"].value)
     bias = np.asarray(trainer.state.params["bias"])
     losses = np.square(x @ kernel + bias - host["y"]).mean(axis=(1, 2))
     counts = mask.sum(axis=(1, 2))
     np.testing.assert_allclose(loss_sum, (losses * counts).sum(), rtol=2e-5)
     assert int(count) == int(counts.sum())
-    np.testing.assert_array_equal(diagnostics["plots"]["pairwise"][0], x[-1, 0, :, None] * x[-1, 0, None, :])
+    np.testing.assert_array_equal(meta["plots"]["pairwise"][0], x[-1, 0, :, None] * x[-1, 0, None, :])
+
+    trainer.per_device_batch_size = 1
+    trainer.local_replicas = jax.local_device_count()
+    trainer.batch = Mock(return_value={k: v.reshape(-1, 8) for k, v in host.items()})
+    trainer.log = Mock()
+    trainer.artifact = Mock()
+    trainer._make_valid_step()(trainer.state, step=7)
+    trainer.log.assert_called_once_with(scalars)
+    name, description, saved = trainer.artifact.call_args.args
+    assert name == "validation" and description == {"step": 7}
+    np.testing.assert_array_equal(saved["aux"]["tokens"][0], x)
+    np.testing.assert_array_equal(saved["intermediates"]["tokens"][0], x[-1])
 
     graph = jax.make_jaxpr(validate)(trainer.state, batch).jaxpr
     scans = [eqn for eqn in graph.eqns if eqn.primitive.name == "scan"]

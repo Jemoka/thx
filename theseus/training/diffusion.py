@@ -77,9 +77,6 @@ class MaskedDiffusionTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
         x = batch_dict["x"]
         padding_mask = batch_dict["padding_mask"]
 
-        if hasattr(state, "merge_params"):
-            params = state.merge_params(params)
-
         # val_step passes no key; deriving one from the tokens varies masks across
         # microbatches but repeats them at every validation.
         if key is None:
@@ -96,7 +93,7 @@ class MaskedDiffusionTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
         targets = jnp.where(is_masked, x, -1)
 
         rngs = {} if deterministic else {"dropout": dropout_key}
-        mutable = ["scalars"]
+        mutable = ["scalars", "aux"]
         if intermediates:
             mutable.extend(("intermediates", "plots"))
 
@@ -115,6 +112,7 @@ class MaskedDiffusionTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
             x.size if padding_mask is None else padding_mask.sum(), 1
         )
         meta: Dict[str, Any] = scalar_metadata(mutated.get("scalars", {}))
+        meta["aux"] = mutated.get("aux", {})
         if intermediates:
             meta.update(
                 {

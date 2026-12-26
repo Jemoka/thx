@@ -638,15 +638,12 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         y = batch_dict["y"]
         padding_mask = batch_dict["padding_mask"]
 
-        if hasattr(state, "merge_params"):
-            params = state.merge_params(params)
-
         dropout_key = None
         if not deterministic and key is not None:
             _, dropout_key = jax_random.split(key)
 
         rngs = {"dropout": dropout_key} if dropout_key is not None else {}
-        mutable = ["scalars"]
+        mutable = ["scalars", "aux"]
         if intermediates:
             mutable.extend(("intermediates", "plots"))
 
@@ -660,6 +657,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             mutable=mutable,
         )
         meta: Dict[str, Any] = scalar_metadata(mutated.get("scalars", {}))
+        meta["aux"] = mutated.get("aux", {})
         if intermediates:
             meta.update(
                 {
@@ -723,7 +721,13 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         dtype: str = "float32",
         fsdp: bool = False,
         activation_checkpointing: bool = False,
-    ) -> Tuple[train_state.TrainState, jax.Array, Any, jax.Array]:
+    ) -> Tuple[
+        train_state.TrainState,
+        jax.Array,
+        Dict[str, jax.Array],
+        jax.Array,
+        Dict[str, Any],
+    ]:
         """Compute gradients over S micro-batches and apply one optimizer step.
 
         Args:
@@ -734,7 +738,10 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             accumulate_steps: Number of micro-batches (S)
 
         Returns:
-            (updated_state, loss, meta, grad_norm); meta is from the last micro-batch
+            (updated_state, loss, scalars, grad_norm, aux).
+            Scalars are flat logging metrics from the final microbatch.
+            Each aux leaf has shape (S, *leaf_shape) in microbatch order.
+            Repeated calls remain separate entries in the Flax tuple.
         """
 
         parameter_storage_sharding = sharding.parameters.unflatten(
@@ -793,8 +800,9 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 reduce, (grad_zero, jnp.array(0.0), key), batch
             )
 
-        # take the last micro-batch's metadata
-        last_meta: Any = jax.tree_util.tree_map(lambda x: x[-1], metas)
+        # Keep the full step for trainer-specific updates, but log only the last microbatch.
+        aux = metas.pop("aux", {})
+        scalars = jax.tree.map(lambda x: x[-1], metas)
 
         grad_sum = jax.lax.with_sharding_constraint(  # type: ignore[no-untyped-call]
             grad_sum, parameter_update_sharding
@@ -818,7 +826,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             )
         )
 
-        return state, loss_sum, last_meta, grad_norm
+        return state, loss_sum, scalars, grad_norm, aux
 
     @classmethod
     def val_step(
@@ -828,7 +836,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         *,
         sharding: ParameterShardingContext,
         fsdp: bool = False,
-    ) -> Tuple[jax.Array, jax.Array, Any]:
+    ) -> Tuple[jax.Array, jax.Array, Dict[str, jax.Array], Dict[str, Any]]:
         """Compute validation loss over S micro-batches.
 
         Args:
@@ -837,12 +845,17 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                    S = accumulation size, B = batch size, T = sequence length
 
         Returns:
-            (loss_sum, token_count, last_meta)
+            (loss_sum, token_count, scalars, meta).
+            Scalars are flat logging metrics from the final microbatch.
+            The validation artifact meta holds its intermediates and plots.
+            Each meta["aux"] leaf has shape (S, *leaf_shape) and includes
+            all microbatches in input order.
         """
 
         def reduce(
             carry: Tuple[jax.Array, jax.Array],
             xb_item: Any,  # PyTree with single batch item (B, T)
+            intermediates: bool = False,
         ) -> Tuple[Tuple[jax.Array, jax.Array], Any]:
             from typing import cast as type_cast
 
@@ -866,7 +879,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     params_pytree,
                     xb_pytree,
                     deterministic=True,
-                    intermediates=True,
+                    intermediates=intermediates,
                 )  # loss_i: scalar
 
             # Extract mask from batch (expected to be dict)
@@ -881,27 +894,25 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             n = mask.sum()  # count real tokens: scalar
             return (loss_sum + loss_i * n, count + n), meta
 
-        # Only the last microbatch's diagnostics are returned. Carry them instead
-        # of stacking potentially large plots across every validation microbatch.
-        initial, first_meta = reduce(
+        # Only the final microbatch needs diagnostics. Keep them out of the scan.
+        totals, earlier = jax.lax.scan(
+            reduce,
             (jnp.array(0.0), jnp.array(0)),
-            jax.tree.map(lambda x: x[0], batch),
+            jax.tree.map(lambda x: x[:-1], batch),
         )
-
-        def reduce_remaining(
-            carry: Tuple[jax.Array, jax.Array, Any], xb_item: Any
-        ) -> Tuple[Tuple[jax.Array, jax.Array, Any], None]:
-            loss_sum, count, _ = carry
-            totals, meta = reduce((loss_sum, count), xb_item)
-            return (*totals, meta), None
-
-        (loss_sum, count, last_meta), _ = jax.lax.scan(
-            reduce_remaining,
-            (*initial, first_meta),
-            jax.tree.map(lambda x: x[1:], batch),
+        (loss_sum, count), scalars = reduce(
+            totals, jax.tree.map(lambda x: x[-1], batch), intermediates=True
         )
-
-        return loss_sum, count, last_meta
+        meta = {
+            "intermediates": scalars.pop("intermediates", {}),
+            "plots": scalars.pop("plots", {}),
+            "aux": jax.tree.map(
+                lambda xs, x: jnp.concatenate((xs, jnp.asarray(x)[None]), axis=0),
+                earlier.get("aux", {}),
+                scalars.pop("aux", {}),
+            ),
+        }
+        return loss_sum, count, scalars, meta
 
     def _make_valid_step(
         self,
@@ -910,6 +921,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         data_shard = NamedSharding(self.mesh, P(None, Axis.BATCH, None))  # type: ignore
 
         assert self.spec.topology is not None
+        replicated = NamedSharding(self.mesh, P())  # type: ignore[no-untyped-call]
         valid_step_inner_jit = jax.jit(
             partial(
                 self.val_step,
@@ -917,34 +929,23 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 fsdp=self.spec.topology.shard.fsdp,
             ),
             in_shardings=(self.state_sharding, data_shard),
-            out_shardings=(None, None, None),
+            # Process zero writes the complete artifact from one local replica.
+            out_shardings=(None, None, None, replicated),
         )
 
         def valid_step_wrapper(
             state: train_state.TrainState,
             step: int = 0,
         ) -> Tuple[float, Dict[str, float]]:
-            loss_sum, count, meta = valid_step_inner_jit(state, batch)
+            loss_sum, count, scalars, meta = valid_step_inner_jit(state, batch)
 
             if self.main_process():
+                if scalars:
+                    self.log(scalars)
                 local_meta = jax.tree.map(
                     lambda value: value.addressable_shards[0].data, meta
                 )
-                scalar_meta = {
-                    name: value
-                    for name, value in local_meta.items()
-                    if name not in ("intermediates", "plots")
-                }
-                if scalar_meta:
-                    self.log(scalar_meta)
-                self.artifact(
-                    "validation",
-                    {"step": step},
-                    {
-                        "intermediates": local_meta.get("intermediates", {}),
-                        "plots": local_meta.get("plots", {}),
-                    },
-                )
+                self.artifact("validation", {"step": step}, local_meta)
 
             loss_sum = jax.device_get(loss_sum)
             count = jax.device_get(count)
@@ -974,18 +975,22 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             jax.Array,
             int,
         ],
-        Tuple[train_state.TrainState, jax.Array, Any, jax.Array],
+        Tuple[train_state.TrainState, jax.Array, Dict[str, jax.Array], jax.Array],
     ]:
         data_shard = NamedSharding(self.mesh, P(None, Axis.BATCH, None))  # type: ignore
         assert self.spec.topology is not None
         step = partial(
             self.train_step,
+            sharding=self.sharding_context,
             dtype=self.args.activation_dtype,
             fsdp=self.spec.topology.shard.fsdp,
             activation_checkpointing=self.spec.topology.shard.activation_checkpointing,
         )
+        # Subclasses can use aux from super().train_step() to update state
+        # such as MoE router biases. The loop drops aux inside jit so XLA
+        # can prune any values the subclass didn't use.
         train_step = jax.jit(
-            partial(step, sharding=self.sharding_context),
+            lambda *args: step(*args)[:-1],
             in_shardings=(self.state_sharding, data_shard, None, None),
             out_shardings=(self.state_sharding, None, None, None),
             donate_argnums=(0,),
@@ -1015,8 +1020,8 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             )
             overhead = 0.0
 
-        # LoRA stores the model's original variables separately from trainable params.
-        params = getattr(self.state, "base_params", self.state.params)
+        params = self.state.params
+        nparams = sum(leaf.size for leaf in jax.tree.leaves(params))
         with configuration(self._debug_config):
             model_flops = self.model.bind({"params": params}).flops(
                 self.args.block_size
@@ -1025,12 +1030,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             logger.warning(
                 "FLOPS | model estimate unavailable; approximating with 6 * parameters * tokens"
             )
-            model_flops = (
-                6
-                * sum(leaf.size for leaf in jax.tree.leaves(params))
-                * self.args.block_size
-            )
-        nparams = sum(leaf.size for leaf in jax.tree.leaves(self.state.params))
+            model_flops = 6 * nparams * self.args.block_size
         flops = model_flops * self.args.batch_size + overhead * nparams
         self._step_flops = float(flops)
         if not self._flops_restored:

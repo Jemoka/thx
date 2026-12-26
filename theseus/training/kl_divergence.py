@@ -236,7 +236,7 @@ class KLDivergenceTrainer(BaseTrainer[C, M], Generic[C, M]):
         rngs = {"dropout": dropout_key} if dropout_key is not None else {}
 
         # Policy forward pass
-        mutable = ["scalars"]
+        mutable = ["scalars", "aux"]
         if intermediates:
             mutable.extend(("intermediates", "plots"))
 
@@ -250,6 +250,7 @@ class KLDivergenceTrainer(BaseTrainer[C, M], Generic[C, M]):
             mutable=mutable,
         )
         meta: Dict[str, Any] = scalar_metadata(mutated.get("scalars", {}))
+        meta["aux"] = mutated.get("aux", {})
         if intermediates:
             meta.update(
                 {

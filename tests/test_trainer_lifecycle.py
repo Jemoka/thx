@@ -129,8 +129,6 @@ def test_backbone_initialization_uses_native_setup(tmp_path, monkeypatch, evalua
 
 
 
-
-
 @pytest.mark.parametrize("accumulation", [1, 2, 4])
 @pytest.mark.parametrize("completed_steps", [0, 2, 6])
 def test_training_loop_counts_completed_updates(accumulation, completed_steps):
@@ -141,9 +139,12 @@ def test_training_loop_counts_completed_updates(accumulation, completed_steps):
     def update(state, batch, key, accumulate_steps):
         return SimpleNamespace(step=state.step + 1), jnp.array(1.), {}, jnp.array(0.)
 
+    step_flops = 128.0
     trainer = Mock(
         base=None,
         state=SimpleNamespace(step=completed_steps),
+        _step_flops=step_flops,
+        _train_flops=completed_steps * step_flops,
         args=SimpleNamespace(
             validate=True, analyze=False, evaluate=False,
             batch_size=8, block_size=128, report_interval=2,
@@ -169,6 +170,7 @@ def test_training_loop_counts_completed_updates(accumulation, completed_steps):
     BaseTrainer.train(trainer)
 
     assert trainer.state.step == 6
+    assert trainer._train_flops == 6 * step_flops
     assert step.call_count == trainer.tick.call_count == 6 - completed_steps
     assert trainer._profiler.measure_step.call_count == step.call_count
     assert [call.kwargs['step'] for call in validate.call_args_list] == [

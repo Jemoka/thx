@@ -86,7 +86,15 @@ class IgnoreFirstTarget(MyTrainer):
 
 ## Extend the forward pass
 
-Add a scalar measurement without changing the loss or model interface.
+Use `self.sow("aux", "features", x)` for values a loss or trainer needs.
+The trainer collects `aux` on every policy forward pass. A custom loss can
+read `meta["aux"]` inside `forward()` so gradients flow through these values.
+
+Pass `intermediates=True` to request the `intermediates` and `plots`
+collections for diagnostics. Validation saves both collections from the
+final microbatch only.
+
+This example adds a scalar measurement without changing the loss or model interface.
 
 ```python
 import jax.numpy as jnp
@@ -104,22 +112,37 @@ class LogitRMS(MyTrainer):
 
 ## Extend step metadata
 
-Delegate the update and aggregation to the base, then add metadata. `**kwargs`
-forwards the base's keyword-only sharding and training options.
+Both steps return `scalars`, a flat dictionary of logging metrics from the
+final microbatch. The loss still accounts for every microbatch.
+
+- `train_step()` returns `aux` separately so a subclass can update state
+  using all microbatches. The compiled training loop discards `aux` after
+  the override returns.
+- `val_step()` returns `meta`, the dictionary saved as the validation
+  artifact. It contains the final microbatch's `intermediates` and `plots`,
+  plus `meta["aux"]` from every microbatch.
+
+With `S` microbatches, each array in `aux` gains a leading axis of length
+`S`. For example, each call that sows a vector of shape `[experts]` produces
+an array of shape `[S, experts]`. Repeated calls stay separate in the Flax
+tuple. Keep validation values small because the artifact stores the full
+stack.
 
 ```python
 class StepMetrics(MyTrainer):
     @classmethod
     def train_step(cls, state, batch, key, accumulate_steps, **kwargs):
-        state, loss, meta, grad_norm = super().train_step(
+        state, loss, scalars, grad_norm, aux = super().train_step(
             state, batch, key, accumulate_steps, **kwargs,
         )
-        return state, loss, {**meta, "grad_norm_squared": grad_norm ** 2}, grad_norm
+        scalars["grad_norm_squared"] = grad_norm ** 2
+        return state, loss, scalars, grad_norm, aux
 
     @classmethod
-    def val_step(cls, state, batch, *, sharding):
-        loss_sum, count, meta = super().val_step(state, batch, sharding=sharding)
-        return loss_sum, count, {**meta, "valid_tokens": count}
+    def val_step(cls, state, batch, **kwargs):
+        loss_sum, count, scalars, meta = super().val_step(state, batch, **kwargs)
+        scalars["valid_tokens"] = count
+        return loss_sum, count, scalars, meta
 ```
 
 ## Change the inspection trace

@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import pytest
 
 from theseus.training.base import BaseTrainer
+from theseus.training.contrastive import ContrastiveTrainer
 from theseus.training.utils import scalar_metadata
 
 
@@ -29,7 +30,8 @@ class RecordingApply:
             return output
         return output, {
             "scalars": {"model/value": (jnp.array(1.0), jnp.array(2.0))},
-            "intermediates": {"features": (jnp.array(3.0),)},
+            "aux": {"features": (jnp.array(3.0),)},
+            "intermediates": {"hidden": (jnp.array(5.0),)},
             "plots": {"weights": (jnp.array(4.0),)},
         }
 
@@ -54,8 +56,9 @@ def test_scalar_metadata_rejects_non_scalar_values() -> None:
 
 
 def test_scalar_metadata_rejects_reserved_and_ambiguous_names() -> None:
-    with pytest.raises(ValueError, match="is reserved"):
-        scalar_metadata({"plots": (jnp.array(1.0),)})
+    for name in ("aux", "intermediates", "plots"):
+        with pytest.raises(ValueError, match="is reserved"):
+            scalar_metadata({name: (jnp.array(1.0),)})
 
     with pytest.raises(ValueError, match="is ambiguous"):
         scalar_metadata(
@@ -77,7 +80,31 @@ def test_base_forward_returns_flat_scalar_metadata() -> None:
 
     _, _, meta = BaseTrainer.forward(state, {}, batch)
 
-    assert apply.mutable_calls == [["scalars"]]
-    assert meta == {"model/value": jnp.array(2.0)}
+    assert apply.mutable_calls == [["scalars", "aux"]]
+    assert meta == {
+        "model/value": jnp.array(2.0),
+        "aux": {"features": (jnp.array(3.0),)},
+    }
+
+    _, _, meta = BaseTrainer.forward(state, {}, batch, intermediates=True)
+    assert apply.mutable_calls[-1] == ["scalars", "aux", "intermediates", "plots"]
+    assert meta["intermediates"] == {"hidden": (jnp.array(5.0),)}
+    assert meta["plots"] == {"weights": (jnp.array(4.0),)}
+
+
+def test_contrastive_keeps_both_policy_outputs_separate_from_reference() -> None:
+    apply = RecordingApply()
+    state = SimpleNamespace(apply_fn=apply, base={}, beta=0.1, label_smooth=0.0)
+    tokens = jnp.ones((1, 3), dtype=jnp.int32)
+    mask = jnp.ones_like(tokens, dtype=jnp.bool_)
+    batch = {"pos": tokens, "neg": tokens, "padding_mask_pos": mask, "padding_mask_neg": mask}
+
+    _, _, meta = ContrastiveTrainer.forward(state, {}, batch, intermediates=True)
+
+    assert apply.mutable_calls == [["scalars", "aux", "intermediates", "plots"]] * 2 + [None, None]
+    for side in ("pos", "neg"):
+        assert meta["aux"][side] == {"features": (jnp.array(3.0),)}
+        assert meta["intermediates"][side] == {"hidden": (jnp.array(5.0),)}
+        assert meta["plots"][side] == {"weights": (jnp.array(4.0),)}
 
 

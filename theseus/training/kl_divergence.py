@@ -25,6 +25,7 @@ from loguru import logger
 
 from theseus.base import PyTree, Topology, ExecutionSpec
 from theseus.config import field, configure
+from theseus.model.flextape import slap
 from theseus.training.base import BaseTrainer, BaseTrainerConfig, M
 from theseus.training.utils import scalar_metadata
 
@@ -213,6 +214,7 @@ class KLDivergenceTrainer(BaseTrainer[C, M], Generic[C, M]):
     # ------------------------------------------------------------------
 
     @staticmethod
+    @slap
     def forward(
         state: train_state.TrainState,
         params: PyTree[jax.Array],

@@ -140,7 +140,7 @@ class ContrastivePaddedDataset(Dataset):
         x_pos = x_pos.astype(np.int64)
         y_neg = y_neg.astype(np.int64)
 
-        # set padding tokens to -1 so model.loss() masks them correctly
+        # Set padding targets to -1 so cross-entropy ignores them.
         x_pos[~mask_pos] = -1
         y_neg[~mask_neg] = -1
 

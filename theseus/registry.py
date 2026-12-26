@@ -1,13 +1,12 @@
 """
 registry.py
-Decorator-based registry for jobs, analyses, datasets, and evaluations.
+Decorator-based registry for jobs, analyses, datasets, evaluations, and FlexTape rules.
 
-Decorators (@job, @analysis, @dataset, @evaluation) can be imported cheaply and used
-to register classes at definition time — no heavy submodule imports happen
-until the registry dicts are actually read.
+Decorators register classes when Python defines them. Reading a registry
+imports the built-in classes on first use.
 
 Usage:
-    from theseus.registry import job, analysis, dataset, evaluation
+    from theseus.registry import job, analysis, dataset, evaluation, flextape
 
     @job("gpt/train/pretrain")
     class PretrainGPT(BaseTrainer[...]): ...
@@ -21,9 +20,12 @@ Usage:
     @evaluation("bbq")
     class BBQEval(RolloutEvaluation): ...
 
-User-defined jobs in scripts are recognized automatically — decorate with
-@job/@analysis/@dataset/@evaluation and the class will coexist with built-in entries
-the moment any code reads from the registry.
+    from theseus.model.flextape import FlexTape
+
+    @flextape("squared_relu")
+    class SquaredReLU(FlexTape): ...
+
+Decorated classes in user scripts can coexist with built-in entries.
 Analyses also appear in JOBS; the analysis templates themselves are unregistered.
 """
 
@@ -31,9 +33,13 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Callable, Iterator, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
+
+if TYPE_CHECKING:
+    from theseus.model.flextape import FlexTape
 
 T = TypeVar("T")
+Rule = TypeVar("Rule", bound="FlexTape")
 
 _registered = False
 
@@ -54,6 +60,7 @@ def ensure_registered() -> None:
     import theseus.experiments  # noqa: F401 — experiment job decorators
     import theseus.evaluation.datasets  # noqa: F401 — evaluation decorators
     import theseus.analysis  # noqa: F401 — analysis job decorators
+    import theseus.model.flextape.flextapes  # noqa: F401 — FlexTape rules
 
 
 class _LazyRegistry(dict[str, Any]):
@@ -104,6 +111,7 @@ JOBS: dict[str, type] = _LazyRegistry()
 ANALYSES: dict[str, type] = _LazyRegistry()
 DATASETS: dict[str, type] = _LazyRegistry()
 EVALUATIONS: dict[str, Callable[[], Any]] = _LazyRegistry()
+FLEXTAPES: dict[str, type[FlexTape]] = _LazyRegistry()
 
 
 def is_builtin_job(cls: Any) -> bool:
@@ -147,6 +155,17 @@ def dataset(key: str) -> Callable[[T], T]:
     def decorator(cls: T) -> T:
         setattr(cls, "DATASET_KEY", key)
         DATASETS[key] = cls  # type: ignore[assignment]
+        return cls
+
+    return decorator
+
+
+def flextape(key: str) -> Callable[[type[Rule]], type[Rule]]:
+    """Register a FlexTape rule under the given key."""
+
+    def decorator(cls: type[Rule]) -> type[Rule]:
+        setattr(cls, "FLEXTAPE_KEY", key)
+        FLEXTAPES[key] = cls
         return cls
 
     return decorator
@@ -208,10 +227,12 @@ __all__ = [
     "ANALYSES",
     "DATASETS",
     "EVALUATIONS",
+    "FLEXTAPES",
     "ensure_registered",
     "is_builtin_job",
     "job",
     "analysis",
     "dataset",
     "evaluation",
+    "flextape",
 ]

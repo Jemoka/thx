@@ -3,7 +3,6 @@ from typing import Any, Optional, List, Tuple, Type
 import numpy as np
 import jax
 import jax.numpy as jnp
-import jax.nn as jnn
 import flax.linen as nn
 
 from theseus.base.axis import ShardingPlan
@@ -11,7 +10,7 @@ from theseus.config import field, configure, patch
 from omegaconf import OmegaConf
 from theseus.model.axes import Axes
 from theseus.model.module import Module
-from theseus.model.unembed import unembed
+from theseus.model.loss import cross_entropy
 from theseus.model.block.llama import LlamaDecoderBlock
 from theseus.model.layers import RMSNorm
 
@@ -111,20 +110,8 @@ class Marin(Module):
         x = self.ln_f(x)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
-        return unembed(x, head, targets)
-
-    def loss(self, logits: jax.Array, targets: jax.Array) -> jax.Array:
-        logits_f32 = logits.astype(jnp.float32)
-        logits_flat = logits_f32.reshape(-1, logits_f32.shape[-1])
-        targets_flat = targets.reshape(-1)
-        mask = targets_flat != -1
-        targets_masked = jnp.where(mask, targets_flat, 0)
-        loss = -jnp.sum(
-            jnn.log_softmax(logits_flat, axis=-1)
-            * jnn.one_hot(targets_masked, self.vocab_size)
-            * mask[:, None]
-        ) / mask.sum().clip(min=1)
-        return loss
+        logits = x @ head.T
+        return logits, cross_entropy(logits, targets) if targets is not None else None
 
     def __call__(
         self,

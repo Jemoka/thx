@@ -43,6 +43,7 @@ from theseus.job import BasicJob, CometLoggingJob, RestoreableJob
 from theseus.config import field, configure, configuration, current_config
 from theseus.data.datasets import DatasetComponent
 
+from theseus.model.flextape import slap
 from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
 from theseus.model.debug import Debugger
@@ -621,6 +622,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
     #### steps ####
 
     @staticmethod
+    @slap
     def forward(
         state: train_state.TrainState,
         params: PyTree[jax.Array],

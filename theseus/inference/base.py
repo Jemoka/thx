@@ -34,6 +34,7 @@ import flax
 from loguru import logger
 
 
+from theseus.model.flextape import slap
 from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
 from theseus.model.utils import can_log_cache_overflow
@@ -299,6 +300,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         )
 
     @staticmethod
+    @slap
     def forward(
         state: train_state.TrainState,
         params: Any,

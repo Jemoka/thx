@@ -9,6 +9,7 @@ from flax.training import train_state
 
 
 from theseus.base import PyTree
+from theseus.model.flextape import slap
 from theseus.model.module import Module
 from theseus.config import field, configure
 from theseus.training.base import BaseTrainer, BaseTrainerConfig, M
@@ -48,6 +49,7 @@ class ContrastiveTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
         )
 
     @staticmethod
+    @slap
     def forward(
         state: train_state.TrainState,
         params: PyTree[jax.Array],
@@ -137,7 +139,7 @@ class ContrastiveTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
         loss_base_neg = jax.lax.stop_gradient(loss_base_neg)
 
         # compute DPO loss and rewards
-        # model.loss() returns per-token-averaged NLL; standard DPO needs total
+        # The model returns mean NLL per token. DPO needs total
         # (summed) log-probs.  Recover total NLL by multiplying back by the
         # number of real target tokens (positions where target != -1).
         n_pos = padding_mask_pos[:, 1:].sum()

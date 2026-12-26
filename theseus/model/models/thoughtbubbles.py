@@ -11,8 +11,8 @@ import flax.linen as nn
 
 from typing import Optional, Tuple, List, Any, Type
 
+from theseus.model.loss import cross_entropy
 from theseus.model.models.base import GPT
-from theseus.model.unembed import unembed
 from theseus.model.block.forking import (
     ThoughtBlock,
     ForkingBlock,
@@ -201,7 +201,8 @@ class Thoughtbubbles(GPT):
         Standard unembed - used when no forking state provided.
         """
         x = self.ln_f(x)
-        return unembed(x, self.wte.astype(jnp.bfloat16), targets)
+        logits = x @ self.wte.astype(jnp.bfloat16).T
+        return logits, cross_entropy(logits, targets) if targets is not None else None
 
     def unembed_forked(
         self,

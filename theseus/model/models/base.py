@@ -8,7 +8,7 @@ from theseus.model.block import Block, RoPEBlock
 from theseus.model.layers import LayerNorm
 from theseus.model.axes import Axes
 from theseus.model.module import Module
-from theseus.model.unembed import unembed
+from theseus.model.loss import cross_entropy
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import field, configure
@@ -147,7 +147,20 @@ class GPT(Module):
         self, x: jax.Array, targets: jax.Array | None = None
     ) -> tuple[jax.Array, jax.Array | None]:
         """Return vocabulary logits and optional mean cross-entropy."""
-        return unembed(self.ln_f(x), self.wte.astype(self._activation_dtype), targets)
+        # owo, what's this? A "high-performance library" doing naive unembedding!?
+        #
+        # Meet your first FlexTape. You write ordinary JAX, and theseus looks
+        # for expressions it knows how to speed up when it traces the forward
+        # pass.
+        #
+        # Here, you just write `cross_entropy(x @ w.T, targets)`. When the
+        # rule matches, theseus replaces the projection and loss together
+        # with the tiled implementation in `theseus/model/unembed.py`.
+        #
+        # To see how this works, look at
+        # `theseus/model/flextape/flextapes/unembed.py`.
+        logits = self.ln_f(x) @ self.wte.astype(self._activation_dtype).T
+        return logits, cross_entropy(logits, targets) if targets is not None else None
 
     #### decode ####
 
@@ -169,25 +182,6 @@ class GPT(Module):
         return x
 
     #### forward ####
-
-    def loss(self, logits: jax.Array, targets: jax.Array) -> jax.Array:
-        """Compute cross-entropy loss given logits and targets."""
-
-        logits_f32 = logits.astype(jnp.float32)
-        logits_flat = logits_f32.reshape(-1, logits_f32.shape[-1])
-        targets_flat = targets.reshape(-1)
-
-        # Mask out ignore index (-1)
-        mask = targets_flat != -1
-        targets_masked = jnp.where(mask, targets_flat, 0)
-
-        loss = -jnp.sum(
-            jax.nn.log_softmax(logits_flat, axis=-1)
-            * jax.nn.one_hot(targets_masked, self.vocab_size)
-            * mask[:, None]
-        ) / mask.sum().clip(min=1)
-
-        return loss
 
     def __call__(
         self,

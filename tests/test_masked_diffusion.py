@@ -15,6 +15,7 @@ from theseus.config import build, configuration, configure, current_config
 from theseus.data.datasets import DatasetComponent
 from theseus.experiments.benchmark import EvaluateMaskedDiffusion
 from theseus.inference.diffusion import MaskedDiffusionEvaluator
+from theseus.model.loss import cross_entropy
 from theseus.model.models import GPT, Bert
 from theseus.training.diffusion import MaskedDiffusionTrainer, MaskedDiffusionTrainState
 from theseus.training.flywheel.strategy import Sampling
@@ -58,10 +59,11 @@ def test_validation_masks_repeat_per_batch():
     assert float(other['masked_diffusion/noise_mean']) != float(meta['masked_diffusion/noise_mean'])
 
 
-def model_loss(model, *args):
-    cfg = tiny_config(model, True)
+def _bert_loss(*args):
+    """Evaluate the masked diffusion objective with a small BERT model."""
+    cfg = tiny_config(Bert, True)
     with configuration(cfg):
-        net = configure(model)
+        net = configure(Bert)
         variables = net.init(jax.random.key(1), TOKENS, deterministic=True)
         return float(net.apply(variables, *args, method='loss'))
 
@@ -73,13 +75,13 @@ def test_loss_weights_masked_positions_by_inverse_noise_over_real_tokens():
     t = jnp.asarray([[0.25], [0.5]])
     real = jnp.asarray([[True] * 4, [True, True, True, False]])
     # (1 / 0.25 + 2 / 0.5) masked-position weights over 7 real tokens.
-    assert model_loss(Bert, logits, targets, t, real) == pytest.approx(np.log(128) * 8 / 7, rel=1e-6)
+    assert _bert_loss(logits, targets, t, real) == pytest.approx(np.log(128) * 8 / 7, rel=1e-6)
 
 
 def test_loss_without_noise_is_the_next_token_loss():
     logits = jax.random.normal(jax.random.key(3), (2, 4, 128))
     targets = jax.random.randint(jax.random.key(4), (2, 4), 0, 128)
-    assert model_loss(Bert, logits, targets) == pytest.approx(model_loss(GPT, logits, targets), rel=1e-6)
+    assert _bert_loss(logits, targets) == pytest.approx(float(cross_entropy(logits, targets)), rel=1e-6)
 
 
 def stub_evaluator():

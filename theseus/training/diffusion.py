@@ -13,6 +13,7 @@ from theseus.config import patch
 from theseus.data.tokenizer import get_tokenizer
 from theseus.evaluation.base import Evaluator
 from theseus.inference.diffusion import MaskedDiffusionEvaluator
+from theseus.model.flextape import slap
 from theseus.model.models import Bert
 from theseus.training.base import BaseTrainer, BaseTrainerConfig, M
 from theseus.training.utils import scalar_metadata
@@ -62,6 +63,7 @@ class MaskedDiffusionTrainer(BaseTrainer[BaseTrainerConfig, M], Generic[M]):
         )
 
     @staticmethod
+    @slap
     def forward(
         state: train_state.TrainState,
         params: PyTree[jax.Array],

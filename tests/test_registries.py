@@ -7,6 +7,17 @@ Migrated from scripts/test_new_datasets.py (registry portions).
 import pytest
 
 
+def test_flextape_registry():
+    from theseus.registry import FLEXTAPES
+
+    rule = FLEXTAPES["chunked_unembed"]
+    assert "squared_relu" not in FLEXTAPES
+
+    from theseus.model.flextape.flextapes import ChunkedUnembed
+
+    assert rule is ChunkedUnembed
+
+
 class TestDatasetRegistry:
     def test_core_datasets_registered(self):
         from theseus.registry import DATASETS

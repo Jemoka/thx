@@ -8,7 +8,8 @@ import numpy as np
 from jax.extend import core
 
 from theseus.model.flextape import FlexTape, hole, slap, trace
-from theseus.model.flextape.flextapes.squared_relu import SquaredReLU
+from theseus.model.flextape.flextapes import SquaredReLU
+from theseus.model.flextape.visitor import Visitor
 
 X = jnp.array([-2., 0., 3.])
 
@@ -22,6 +23,32 @@ def _ops(fn):
 def _lower(fn):
     """Give both functions the same name so their StableHLO can be compared."""
     return jax.jit(lambda x: fn(x)).lower(X).as_text()
+
+
+def test_gelu_replay():
+    """Check that replay saves only x and preserves a weighted GELU gradient."""
+    x = jnp.linspace(-5, 5, 60, dtype=jnp.bfloat16).reshape(2, 3, 10)
+    grad = jnp.flip(x, axis=-1)
+    replay = slap(jax.nn.gelu)
+    program, _ = trace(jax.nn.gelu, x)
+    assert [eq.primitive.name for eq in program.jaxpr.eqns] == ["custom_vjp_call"]
+
+    expected, original_backward = jax.vjp(jax.jit(jax.nn.gelu), x)
+    actual, replay_backward = jax.vjp(jax.jit(replay), x)
+    saved = jax.tree.leaves(replay_backward)
+    assert len(saved) == 1
+    np.testing.assert_array_equal(saved[0], x)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(replay_backward(grad)[0], original_backward(grad)[0])
+
+
+def test_gelu_replay_scope():
+    """Replay approximate GELU on vectors and matrices, leaving exact GELU alone."""
+    for x in (X, X[None, :].astype(jnp.float16)):
+        program, _ = trace(jax.nn.gelu, x)
+        assert [eq.primitive.name for eq in program.jaxpr.eqns] == ["custom_vjp_call"]
+        exact, _ = trace(lambda a: jax.nn.gelu(a, approximate=False), x)
+        assert all(eq.primitive.name != "custom_vjp_call" for eq in exact.jaxpr.eqns)
 
 
 def test_squared_relu_opt_in():
@@ -195,19 +222,46 @@ def test_side_effect():
     np.testing.assert_array_equal(seen[0], [0., 0., 9.])
 
 
+def test_additional_rules():
+    """Try registered and extra rules once each, even if the lists overlap."""
+    class Square(FlexTape):
+        match = staticmethod(jnp.square)
+        run = staticmethod(lambda x: x * x)
+
+    class Double(FlexTape):
+        match = staticmethod(lambda x: x + x)
+        run = staticmethod(lambda x: 2 * x)
+
+    def model(x):
+        """Give each rule a separate expression to replace."""
+        return jnp.square(x), x + x
+
+    with patch("theseus.model.flextape.engine.FLEXTAPES", {"square": Square}):
+        for tapes in (None, []):
+            assert _lower(slap(model, tapes=tapes)) == _lower(lambda x: (x * x, x + x))
+        assert _lower(slap(tapes=[Double])(model)) == _lower(lambda x: (x * x, 2 * x))
+        assert _lower(slap(model, default=False, tapes=[Double])) == _lower(
+            lambda x: (jnp.square(x), 2 * x)
+        )
+        extras = [Double, Square, Double]
+        with patch("theseus.model.flextape.engine.Visitor", wraps=Visitor) as visitor:
+            trace(model, X, tapes=extras)
+            assert [call.args[0] for call in visitor.call_args_list] == [Square, Double]
+
+
 def test_explicit_rules():
-    """An explicit list, including an empty one, bypasses registry discovery."""
-    @slap(tapes=[SquaredReLU])
+    """Skip registry discovery when the caller disables defaults."""
+    @slap(default=False, tapes=[SquaredReLU])
     def selected(x):
         """Use only the squared ReLU rule for this function."""
         return jnp.square(jax.nn.relu(x))
 
     with patch("theseus.model.flextape.engine.FLEXTAPES", None):
         assert _lower(selected) == _lower(SquaredReLU.run)
-        assert slap(SquaredReLU.match, tapes=[]) is SquaredReLU.match
-        original, _ = trace(SquaredReLU.match, X, tapes=[])
+        assert slap(SquaredReLU.match, default=False) is SquaredReLU.match
+        assert slap(default=False, tapes=[])(SquaredReLU.match) is SquaredReLU.match
+        original, _ = trace(SquaredReLU.match, X, default=False)
         assert original.jaxpr.eqns[-1].primitive.name == "square"
-    assert _lower(slap(tapes=None)(SquaredReLU.match)) == _lower(SquaredReLU.match)
 
 
 @patch("theseus.model.flextape.engine.FLEXTAPES", {"squared_relu": SquaredReLU})

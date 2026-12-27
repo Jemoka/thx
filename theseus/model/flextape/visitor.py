@@ -9,6 +9,18 @@ from jax.extend import core
 
 from .base import FlexTape
 from .hole import _hole
+from .slot import Capture, slot, slots
+
+
+class _Match(NamedTuple):
+    """Keep variable bindings and captured functions together while trying a match."""
+
+    variables: dict[core.Var, core.Var]
+    functions: dict[int, Capture]
+
+    def _copy(self) -> "_Match":
+        """Try an alternative without changing the match if it fails."""
+        return _Match(self.variables.copy(), self.functions.copy())
 
 
 class _Replacement(NamedTuple):
@@ -17,6 +29,7 @@ class _Replacement(NamedTuple):
     inputs: tuple[core.Var, ...]
     outputs: tuple[core.Var, ...]
     tree: jax.tree_util.PyTreeDef
+    captures: tuple[Capture, ...]
 
 
 class Visitor:
@@ -78,11 +91,21 @@ class Visitor:
         self._positions = {v: i for i, eq in enumerate(graph.eqns) for v in eq.outvars}
         # Trace once per input signature. Only try patterns that can produce
         # the shape and dtype of the value we are visiting.
+        casts = defaultdict(set)
+        for eq in graph.eqns:
+            if eq.primitive is jax.lax.convert_element_type_p:
+                output: Any = eq.outvars[0].aval
+                if jax.numpy.issubdtype(output.dtype, jax.numpy.floating):
+                    casts[output.shape].add(output.dtype)
+
         patterns = defaultdict(list)
-        for inputs in dict.fromkeys(self.rule.input_signatures(self._producers)):
-            pattern = self._trace_pattern(inputs)
-            if pattern is not None:
-                patterns[pattern[0].aval].append(pattern)
+        for inputs in dict.fromkeys(self.rule.match_inputs(self._producers)):
+            for closed, shape in slot.patterns(self.rule.match, inputs, casts):
+                root = self._pattern_root(closed.jaxpr)
+                if root is not None:
+                    patterns[root.aval].append(
+                        (root, closed.jaxpr, jax.tree.structure(shape))
+                    )
 
         for result in self._producers:
             for pattern in patterns.get(result.aval, ()):
@@ -125,16 +148,9 @@ class Visitor:
 
         return jax.make_jaxpr(rebuild)(*program.in_avals)
 
-    def _trace_pattern(
-        self, inputs: tuple[Any, ...]
-    ) -> tuple[core.Var, core.Jaxpr, jax.tree_util.PyTreeDef] | None:
+    @staticmethod
+    def _pattern_root(graph: core.Jaxpr) -> core.Var | None:
         """Start at the last returned operation so its inputs can identify earlier outputs."""
-        try:
-            closed, shape = jax.make_jaxpr(self.rule.match, return_shape=True)(*inputs)
-        except (TypeError, ValueError):
-            # For example, two arrays might not broadcast together.
-            return None
-        graph = closed.jaxpr
         if graph.effects or graph.constvars or not graph.outvars:
             return None
         if any(isinstance(v, core.Literal) or v in graph.invars for v in graph.outvars):
@@ -142,7 +158,7 @@ class Visitor:
         for eq in reversed(graph.eqns):
             for v in eq.outvars:
                 if v in graph.outvars:
-                    return v, graph, jax.tree.structure(shape)
+                    return v
         return None
 
     def _visit_expression(
@@ -155,10 +171,9 @@ class Visitor:
         """Match every output with the same inputs before changing any of them."""
         expected = {v: eq for eq in pattern.eqns for v in eq.outvars}
 
-        def visit_input(
-            want: Any, got: Any, bindings: dict[core.Var, core.Var]
-        ) -> bool:
+        def visit_input(want: Any, got: Any, match: _Match) -> bool:
             """Follow each input back to its producer, respecting the output index."""
+            bindings = match.variables
             if want.aval != got.aval:
                 return False
             if isinstance(want, core.Literal) or isinstance(got, core.Literal):
@@ -172,43 +187,66 @@ class Visitor:
             if want in pattern.invars:
                 bindings[want] = got
                 return True
+            source = expected[want]
+            if source.primitive is slot.marker:
+                number = source.params["number"]
+                for transform in Capture.find(
+                    got, source.invars, self._producers, self._claimed
+                ):
+                    previous = match.functions.get(number)
+                    if previous is not None and not previous.same_as(transform):
+                        continue
+                    trial = match._copy()
+                    trial.functions[number] = transform
+                    if all(
+                        visit_input(arg, value, trial)
+                        for arg, value in zip(
+                            source.invars, transform.inputs, strict=True
+                        )
+                    ):
+                        bindings.update(trial.variables)
+                        match.functions.update(trial.functions)
+                        bindings[want] = got
+                        return True
+                return False
+
             eq = self._producers.get(got)
             if eq is None or got in self._claimed or got in bindings.values():
                 return False
-            source = expected[want]
             if source.outvars.index(want) != eq.outvars.index(got):
                 return False
             if not self.rule.equivalent(source, eq):
                 return False
             bindings.update(zip(source.outvars, eq.outvars, strict=True))
             return all(
-                visit_input(a, b, bindings)
+                visit_input(a, b, match)
                 for a, b in zip(source.invars, eq.invars, strict=True)
             )
 
-        def visit_outputs(bindings: dict[core.Var, core.Var]) -> bool:
+        def visit_outputs(match: _Match) -> bool:
             """Try sibling expressions such as sin(x) and cos(x) with the same x."""
             for output in pattern.outvars:
-                if output in bindings:
+                if output in match.variables:
                     continue
                 for candidate in self._producers:
-                    trial = bindings.copy()
+                    trial = match._copy()
                     if visit_input(output, candidate, trial) and visit_outputs(trial):
                         return True
                 return False
+            return self._record(pattern, match, tree)
 
-            return self._record(pattern, bindings, tree)
-
-        bindings: dict[core.Var, core.Var] = {}
-        return visit_input(root, result, bindings) and visit_outputs(bindings)
+        match = _Match({}, {})
+        return visit_input(root, result, match) and visit_outputs(match)
 
     def _record(
         self,
         pattern: core.Jaxpr,
-        bindings: dict[core.Var, core.Var],
+        match: _Match,
         tree: jax.tree_util.PyTreeDef,
     ) -> bool:
         """Keep a complete match only if its inputs are available before its outputs."""
+        bindings = match.variables
+        captures = tuple(match.functions[i] for i in sorted(match.functions))
         if not all(v in bindings for v in pattern.invars):
             return False
         inputs = tuple(bindings[v] for v in pattern.invars)
@@ -228,7 +266,7 @@ class Visitor:
         self._claimed.update(
             value for var, value in bindings.items() if var not in pattern.invars
         )
-        replacement = _Replacement(inputs, outputs, tree)
+        replacement = _Replacement(inputs, outputs, tree, captures)
         self._replacements.update((v, replacement) for v in outputs)
         return True
 
@@ -238,7 +276,8 @@ class Visitor:
 
     def _replace(self, match: _Replacement, values: dict[Any, Any]) -> None:
         """Run the rule once and bind each returned array to its original use."""
-        result = self.rule.run(*(values[v] for v in match.inputs))
+        with slots.bind(match.captures):
+            result = self.rule.run(*(values[v] for v in match.inputs))
         leaves, tree = jax.tree.flatten(result)
         if tree != match.tree:
             raise TypeError(f"{self.rule.__name__}.run changed the output structure")

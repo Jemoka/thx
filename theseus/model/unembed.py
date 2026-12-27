@@ -155,6 +155,7 @@ These measurements used 4,096 tokens per projection and 256 per loss chunk.
 On two GPUs we used PyTorch collectives around Megatron's projection and TE loss.
 """
 
+from collections.abc import Callable
 from functools import partial
 import math
 
@@ -172,12 +173,29 @@ NUM_TOKENS_PER_PROJECTION_CHUNK = 4096
 NUM_TOKENS_PER_LOSS_CHUNK = 2048
 
 
+# Smaller tiles limit the extra memory used by the transform and its derivative.
+NUM_TOKENS_PER_TRANSFORMED_LOSS_CHUNK = 256
+
+ScoreTransform = Callable[[jax.Array], jax.Array]
+
+
 def unembed(
     x: jax.Array,
     wta: jax.Array,
     targets: jax.Array | None = None,
+    *,
+    score_transform: ScoreTransform | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Project token features onto the vocabulary and optionally compute loss.
+
+    Each row of ``z = x @ wta.T`` scores the vocabulary for one token.
+    If you supply a function ``f``, the model returns ``s = f(z)``.
+    For target ``t``, the loss is ``-log_softmax(s)[t]``.
+    The transform runs before softmax, including when you request only loss.
+
+    For example, smoothly limit scores to the interval (-15, 15) with
+
+        score_transform=lambda z: 15 * jnp.tanh(z.astype(jnp.float32) / 15)
 
     Note:
         Both outputs share one projection. JIT drops unused logits.
@@ -186,13 +204,19 @@ def unembed(
         x: Token features of shape [..., features].
         wta: Projection weights of shape [vocabulary, features].
         targets: Token indices of shape x.shape[:-1]. Use -1 to ignore a token.
+        score_transform: A pure function of the scores, or None to leave them
+            unchanged. It must preserve shape and process each token independently.
+            It may change the floating-point dtype. The loss calls it on small
+            groups of tokens, so it must give the same result for any group size.
+            Use fixed constants, without closing over trainable parameters.
 
     Returns:
         Logits of shape [..., vocabulary] and mean cross-entropy.
         The loss is None when targets are omitted.
     """
     if targets is None:
-        return x @ wta.T, None
+        logits = x @ wta.T
+        return score_transform(logits) if score_transform is not None else logits, None
     if targets.shape != x.shape[:-1]:
         raise ValueError("Expected one target per token")
 
@@ -200,23 +224,37 @@ def unembed(
     batch = max(1, targets.shape[0]) if targets.ndim > 1 else 1
     dp_ranklocal_size = get_local_size_for(Axes.BATCH, batch)
     dtype = jnp.result_type(x, wta)
-    return cross_entropy_from_residuals(
-        x.astype(dtype), wta.astype(dtype), targets, dp_ranklocal_size
+    logits, loss = cross_entropy_from_residuals(
+        x.astype(dtype), wta.astype(dtype), targets, dp_ranklocal_size, score_transform
     )
+    # JAX drops the output transform when only the loss is used.
+    return score_transform(logits) if score_transform is not None else logits, loss
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(3,))
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4))
 def cross_entropy_from_residuals(
     x: jax.Array,
     wta: jax.Array,
     targets: jax.Array,
     dp_ranklocal_size: int | None = None,
+    score_transform: ScoreTransform | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Return logits and mean loss over valid tokens.
+    """Return raw projections and mean loss over valid tokens.
 
-    By default, the full logical batch determines both chunk sizes.
+    Args:
+        x: One row of features per token.
+        wta: One row of weights per vocabulary entry.
+        targets: One vocabulary index per token, or -1 to ignore it.
+        dp_ranklocal_size: Examples per device. Defaults to the full batch.
+        score_transform: Transform scores for the loss only. ``unembed`` applies
+            the same function to the returned logits when needed.
+
+    Returns:
+        The raw projection and mean loss over valid tokens.
     """
-    outputs, _ = fwd(x, wta, targets, dp_ranklocal_size, training=False)
+    outputs, _ = fwd(
+        x, wta, targets, dp_ranklocal_size, score_transform, training=False
+    )
     return outputs
 
 
@@ -225,6 +263,7 @@ def fwd(
     wta: jax.Array,
     targets: jax.Array,
     dp_ranklocal_size: int | None = None,
+    score_transform: ScoreTransform | None = None,
     *,
     training: bool = True,
 ) -> tuple[
@@ -248,6 +287,7 @@ def fwd(
         wta: Projection weights of shape [vocabulary, features].
         targets: One vocabulary index per token. Use -1 to ignore a token.
         dp_ranklocal_size: Examples per data-parallel rank, or None for the full batch.
+        score_transform: Transform each group of scores before computing loss.
         training: Compute gradients alongside the loss.
 
     Returns:
@@ -268,11 +308,15 @@ def fwd(
     if local_batch < 1:
         raise ValueError("dp_ranklocal_size must be positive")
     chunk_size = max(1, NUM_TOKENS_PER_PROJECTION_CHUNK // local_batch)
-    loss_chunk_size = max(1, NUM_TOKENS_PER_LOSS_CHUNK // local_batch)
-    # Avoid a partial loss chunk in every projection without adding a projection.
-    aligned = chunk_size - chunk_size % loss_chunk_size
-    if aligned and math.ceil(length / aligned) == math.ceil(length / chunk_size):
-        chunk_size = aligned
+    loss_tokens = NUM_TOKENS_PER_LOSS_CHUNK
+    if score_transform is not None:
+        loss_tokens = min(loss_tokens, NUM_TOKENS_PER_TRANSFORMED_LOSS_CHUNK)
+    loss_chunk_size = max(1, loss_tokens // local_batch)
+    if score_transform is None:
+        # Keep complete loss chunks when this costs no extra projection.
+        aligned = chunk_size - chunk_size % loss_chunk_size
+        if aligned and math.ceil(length / aligned) == math.ceil(length / chunk_size):
+            chunk_size = aligned
     scale = 1.0 / jnp.maximum(1, (labels != -1).sum()).astype(jnp.float32)
 
     def project(
@@ -286,7 +330,13 @@ def fwd(
         # Under vmap the write clamps its index separately from the read,
         # preventing XLA from fusing the gradient and the in-place update.
         loss, dz = scan_rows(
-            loss, logits, t, scale, training=training, chunk_size=loss_chunk_size
+            loss,
+            logits,
+            t,
+            scale,
+            training=training,
+            chunk_size=loss_chunk_size,
+            score_transform=score_transform,
         )
         # Write directly in batch order to avoid transposing all the logits.
         if output is not None:
@@ -323,6 +373,7 @@ def fwd(
 
 def bwd(
     dp_ranklocal_size: int | None,
+    score_transform: ScoreTransform | None,
     saved: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     g: tuple[jax.Array | SymbolicZero, jax.Array | SymbolicZero],
 ) -> tuple[jax.Array, jax.Array, None]:
@@ -334,6 +385,7 @@ def bwd(
 
     Args:
         dp_ranklocal_size: Only used to size chunks in the forward pass.
+        score_transform: Its derivative is included in the saved loss gradients.
         saved: Inputs x and wta and their loss gradients.
         g: Gradients with respect to the logits and the loss.
 
@@ -366,6 +418,7 @@ def scan_rows(
     *,
     training: bool,
     chunk_size: int = NUM_TOKENS_PER_LOSS_CHUNK,
+    score_transform: ScoreTransform | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute cross-entropy and its gradient for groups of complete rows.
 
@@ -385,6 +438,7 @@ def scan_rows(
         scale: Reciprocal of the valid token count across all chunks.
         training: Replace each group of logits with its gradients.
         chunk_size: Number of tokens from one example per step.
+        score_transform: Transform each group of scores before computing loss.
 
     Returns:
         Updated loss and the logits buffer, containing gradients during training.
@@ -399,8 +453,18 @@ def scan_rows(
         tile = lax.dynamic_slice_in_dim(buffer, start, size, axis=-2)
         t = lax.dynamic_slice_in_dim(targets, start, size, axis=-1)
         valid = t != -1
-        target = jnp.take_along_axis(tile, jnp.where(valid, t, 0)[..., None], axis=-1)
-        scores = tile.astype(jnp.float32)
+        scores = tile
+        if score_transform is not None:
+            # Keep the pullback local to this tile, never the full projection.
+            scores, pullback = jax.vjp(score_transform, tile)
+            if scores.shape != tile.shape or not jnp.issubdtype(
+                scores.dtype, jnp.floating
+            ):
+                raise ValueError(
+                    "score_transform must return floating scores of the same shape"
+                )
+        target = jnp.take_along_axis(scores, jnp.where(valid, t, 0)[..., None], axis=-1)
+        scores = scores.astype(jnp.float32)
         lse = jax.nn.logsumexp(scores, axis=-1)
         losses = lse - target[..., 0].astype(jnp.float32)
         total += jnp.where(valid, losses, 0.0).sum(axis=-1) * scale
@@ -408,10 +472,12 @@ def scan_rows(
         if training:
             p = jnp.exp(scores - lse[..., None])
             hit = jnp.arange(tile.shape[-1]) == t[..., None]
-            dz = ((p - hit) * jnp.where(valid, scale, 0.0)[..., None]).astype(
-                tile.dtype
+            dz = (p - hit) * jnp.where(valid, scale, 0.0)[..., None]
+            if score_transform is not None:
+                (dz,) = pullback(dz.astype(target.dtype))
+            buffer = lax.dynamic_update_slice_in_dim(
+                buffer, dz.astype(tile.dtype), start, axis=-2
             )
-            buffer = lax.dynamic_update_slice_in_dim(buffer, dz, start, axis=-2)
         return (total, buffer), None
 
     num_loss_chunks, remaining_tokens = divmod(logits.shape[-2], chunk_size)

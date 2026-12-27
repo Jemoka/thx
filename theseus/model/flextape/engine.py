@@ -18,7 +18,7 @@ Tapes = list[type[FlexTape]] | None
 
 
 def trace(
-    fn: Callable[..., Any], *inputs: Any, tapes: Tapes = None
+    fn: Callable[..., Any], *inputs: Any, tapes: Tapes = None, default: bool = True
 ) -> tuple[core.ClosedJaxpr, jax.tree_util.PyTreeDef]:
     """Apply FlexTape rules to a function for the given inputs.
 
@@ -29,31 +29,35 @@ def trace(
     Args:
         fn: The function to rewrite.
         *inputs: One example array for each positional argument of ``fn``.
-        tapes: Rule classes to apply. None selects the registry. An empty list skips all rules.
+        tapes: Extra rules to try alongside the registered rules.
+        default: Set to False to skip the registry and try only ``tapes``.
 
     Returns:
         The rewritten Jaxpr and the information JAX uses to put its
         outputs back into the lists, tuples or dictionaries returned by ``fn``.
     """
     program, shape = jax.make_jaxpr(fn, return_shape=True)(*inputs)
-    rules = FLEXTAPES.values() if tapes is None else tapes
+    registered = FLEXTAPES.values() if default else ()
+    rules = dict.fromkeys([*registered, *(tapes or ())])
     for rule in sorted(rules, key=lambda rule: rule.NICE):
         program = Visitor(rule).visit(program)
     return program, jax.tree.structure(shape)
 
 
 @overload
-def slap(fn: Callable[P, R], *, tapes: Tapes = None) -> Callable[P, R]: ...
+def slap(
+    fn: Callable[P, R], *, tapes: Tapes = None, default: bool = True
+) -> Callable[P, R]: ...
 
 
 @overload
 def slap(
-    fn: None = None, *, tapes: Tapes = None
+    fn: None = None, *, tapes: Tapes = None, default: bool = True
 ) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 
 
 def slap(
-    fn: Callable[..., Any] | None = None, *, tapes: Tapes = None
+    fn: Callable[..., Any] | None = None, *, tapes: Tapes = None, default: bool = True
 ) -> Callable[..., Any]:
     """Let FlexTape rewrite expressions when JAX traces unknown input values.
 
@@ -70,7 +74,7 @@ def slap(
 
         @jax.jit
         @jax.grad
-        @slap
+        @slap(tapes=[SquaredReLU])
         def loss(x):
             return jnp.square(jax.nn.relu(x)).sum()
 
@@ -79,16 +83,19 @@ def slap(
 
     Args:
         fn: The function whose expressions FlexTape may replace.
-        tapes: Use ``@slap(tapes=[SquaredReLU])`` to apply only that rule.
-            The default, ``None``, uses the registry. An empty list disables rewrites.
+        tapes: Extra rules to try alongside the registered rules. FlexTape
+            tries each class once, even if it is already registered.
+        default: Set to False to skip the registry. For example,
+            ``@slap(default=False, tapes=[SquaredReLU])`` tries only that rule.
+            Without extra rules, ``@slap(default=False)`` leaves the function unchanged.
 
     Returns:
         A function you call just like ``fn``.
     """
 
     if fn is None:
-        return partial(slap, tapes=tapes)
-    if tapes == []:
+        return partial(slap, tapes=tapes, default=default)
+    if not default and not tapes:
         return fn
 
     @wraps(fn)
@@ -111,7 +118,7 @@ def slap(
             positional, named = jax.tree.unflatten(tree, values)
             return fn(*positional, **named)
 
-        program, outputs = trace(call, *dynamic.values(), tapes=tapes)
+        program, outputs = trace(call, *dynamic.values(), tapes=tapes, default=default)
         return jax.tree.unflatten(
             outputs, core.jaxpr_as_fun(program)(*dynamic.values())
         )

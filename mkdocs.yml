@@ -90,6 +90,7 @@ nav:
       - Provider Configuration: How-to/remote-configuration/providers.md
       - Metadata Store: How-to/remote-configuration/metadata-store.md
       - JuiceFS Integration: How-to/remote-configuration/juicefs.md
+    - Peephole Optimisations: How-to/flextape.md
     - Adding Things:
       - Overview: How-to/adding/index.md
       - Adding Components:

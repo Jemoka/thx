@@ -10,15 +10,29 @@ from theseus.model.flextape import FlexTape
 # @slap(tapes=[SquaredReLU]) to try it on your workload.
 # @flextape("squared_relu")
 class SquaredReLU(FlexTape):
-    """Reuse the output of ReLU to differentiate squared ReLU.
+    r"""Reuse the output of ReLU to differentiate squared ReLU.
 
-    The original expression is ``y = max(x, 0)^2``. Its derivative is
-    ``2x`` for positive inputs and zero for negative inputs. At zero,
-    both sides have slope zero.
+    ReLU replaces negative inputs with zero. Squaring its result $r$
+    gives the output $y$. The slope of $y$ is twice the input $x$ for
+    positive inputs and zero for negative inputs. At zero the slopes
+    from both sides agree.
 
-    Save ``r = max(x, 0)`` during the forward pass. Given the gradient
-    ``dL/dy`` of the loss, the backward pass computes
-    ``dL/dx = (2 * r) * dL/dy`` without checking the sign of x again.
+    $$
+    r = \max(x,0),\qquad y = r^2,\qquad \frac{dy}{dx} = 2r.
+    $$
+
+    JAX can check the sign of $x$ again when differentiating ReLU.
+    This FlexTape saves $r$ before squaring it. When the gradient of the
+    loss $L$ arrives, the backward pass doubles $r$ to get the slope
+    without another sign check.
+
+    $$
+    \frac{\partial L}{\partial x} = (2r)\frac{\partial L}{\partial y}.
+    $$
+
+    References:
+        [Primer](https://arxiv.org/abs/2109.08668) uses squared ReLU
+        in transformer layers.
     """
 
     NICE = 0  # Higher values run later.

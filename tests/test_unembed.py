@@ -8,9 +8,15 @@ import pytest
 from theseus.model import unembed
 
 
+def _softcap(z):
+    """Limit the scores in float32, even for bfloat16 projections."""
+    return 15 * jnp.tanh(z.astype(jnp.float32) / 15)
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 @pytest.mark.parametrize("tokens,vocab", [(1, 5), (3, 5), (8, 16), (11, 19)])
-def test_unembed(monkeypatch, dtype, tokens, vocab):
+@pytest.mark.parametrize("softcap", [False, True])
+def test_unembed(monkeypatch, dtype, tokens, vocab, softcap):
     """Exercise partial loss chunks and padded projection chunks."""
     monkeypatch.setattr(unembed, "NUM_TOKENS_PER_PROJECTION_CHUNK", 8)
     monkeypatch.setattr(unembed, "NUM_TOKENS_PER_LOSS_CHUNK", 4)
@@ -22,14 +28,16 @@ def test_unembed(monkeypatch, dtype, tokens, vocab):
 
     def dense(x, w):
         logits = x @ w.T
+        if softcap:
+            logits = 15 * jnp.tanh(logits.astype(jnp.float32) / 15)
         logp = jax.nn.log_softmax(logits.astype(jnp.float32))
         selected = jnp.take_along_axis(logp, t[..., None], axis=-1)[..., 0]
         return logits, -jnp.where(t == -1, 0, selected).sum() / (t != -1).sum()
 
     def project(x, w):
-        return unembed.unembed(x, w, t)
+        return unembed.unembed(x, w, t, score_transform=_softcap if softcap else None)
 
-    logits, loss = unembed.unembed(x, w)
+    logits, loss = unembed.unembed(x, w, score_transform=_softcap if softcap else None)
     assert loss is None
     expected = dense(x, w)
     np.testing.assert_array_equal(logits, expected[0])
@@ -38,7 +46,8 @@ def test_unembed(monkeypatch, dtype, tokens, vocab):
     # Both outputs contribute gradients, including a non-unit loss multiplier.
     (actual, pullback) = jax.vjp(jax.jit(project), x, w)
     (_, reference) = jax.vjp(dense, x, w)
-    np.testing.assert_array_equal(actual[0], logits)
+    assert actual[0].dtype == (jnp.float32 if softcap else dtype)
+    np.testing.assert_allclose(actual[0], logits, rtol=2e-6 if softcap else 0)
     np.testing.assert_allclose(actual[1], expected[1], atol=2e-6)
     for g in (jnp.zeros_like(logits), logits / logits.size):
         cotangent = (g, jnp.float32(-2))
@@ -49,13 +58,14 @@ def test_unembed(monkeypatch, dtype, tokens, vocab):
             assert error <= tolerance * jnp.linalg.norm(want.astype(jnp.float32))
 
 
-def test_ignored_targets():
+@pytest.mark.parametrize("softcap", [False, True])
+def test_ignored_targets(softcap):
     """A fully ignored batch contributes zero loss and gradients."""
     x = jnp.ones((3, 4), jnp.bfloat16)
     w = jnp.ones((5, 4), jnp.float32)
     t = jnp.full((3,), -1)
     loss, (dx, dw) = jax.jit(jax.value_and_grad(
-        lambda x, w: unembed.unembed(x, w, t)[1], (0, 1)
+        lambda x, w: unembed.unembed(x, w, t, score_transform=_softcap if softcap else None)[1], (0, 1)
     ))(x, w)
     assert loss == 0
     assert dx.dtype == x.dtype and dw.dtype == w.dtype
@@ -79,30 +89,36 @@ def test_bf16_target_rounding(vocab):
     assert dw[0, 1] < 0
 
 
-def test_logits_gradient(monkeypatch):
+@pytest.mark.parametrize("softcap", [False, True])
+def test_logits_gradient(monkeypatch, softcap):
     """A caller can use just the logits, even when it supplied targets."""
     monkeypatch.setattr(unembed, "NUM_TOKENS_PER_PROJECTION_CHUNK", 8)
     x = jnp.arange(40, dtype=jnp.float32).reshape(2, 5, 4)
     w = jnp.eye(4)
     t = jnp.full((2, 5), -1)
-    logits = lambda x, w: unembed.unembed(x, w, t)[0].sum()
+    logits = lambda x, w: unembed.unembed(x, w, t, score_transform=_softcap if softcap else None)[0].sum()
     dx, dw = jax.jit(jax.grad(logits, (0, 1)))(x, w)
-    np.testing.assert_array_equal(dx, jnp.ones_like(x))
-    np.testing.assert_array_equal(dw, jnp.ones_like(x).reshape(-1, 4).T @ x.reshape(-1, 4))
+    expected = 1 - jnp.tanh(x / 15) ** 2 if softcap else jnp.ones_like(x)
+    np.testing.assert_allclose(dx, expected, atol=3e-7 if softcap else 0, rtol=0)
+    np.testing.assert_allclose(
+        dw, expected.reshape(-1, 4).T @ x.reshape(-1, 4), rtol=1e-6 if softcap else 0
+    )
 
 
-def test_loss_only_projection():
+@pytest.mark.parametrize("softcap", [False, True])
+def test_loss_only_projection(softcap):
     """The loss and its two gradients only need three matrix products."""
     x = jax.ShapeDtypeStruct((2, 8192, 2048), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((128256, 2048), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((2, 8192), jnp.int32)
-    loss = lambda x, w, t: unembed.unembed(x, w, t)[1]
+    loss = lambda x, w, t: unembed.unembed(x, w, t, score_transform=_softcap if softcap else None)[1]
     step = jax.jit(jax.value_and_grad(loss, (0, 1)))
     program = step.lower(x, w, t).as_text()
     assert program.count("stablehlo.dot_general") == 3
     assert "16384x128256" not in program
     assert "2x8192x128256" not in program
-    both = jax.jit(unembed.unembed).lower(x, w, t).as_text()
+    both = jax.jit(lambda x, w, t: unembed.unembed(x, w, t, score_transform=_softcap if softcap else None))
+    both = both.lower(x, w, t).as_text()
     assert both.count("stablehlo.dot_general") == 1
 
 
@@ -149,7 +165,8 @@ def test_projection_alignment(monkeypatch, length, projection):
 
 @pytest.mark.parametrize("batch_axes", ["examples", ("examples", "replicas")])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-def test_unembed_sharded_batch(monkeypatch, batch_axes, dtype):
+@pytest.mark.parametrize("softcap", [False, True])
+def test_unembed_sharded_batch(monkeypatch, batch_axes, dtype, softcap):
     """Scan local tokens and normalize across replicas, including empty ones."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -165,7 +182,7 @@ def test_unembed_sharded_batch(monkeypatch, batch_axes, dtype):
     w = jax.random.normal(jax.random.key(1), (17, 8)).astype(dtype)
     t = jnp.arange(44).reshape(4, 11) % 17
     t = t.at[:2].set(-1).at[2, :8].set(-1)
-    loss = lambda x, w, t: unembed.unembed(x, w, t)[1]
+    loss = lambda x, w, t: unembed.unembed(x, w, t, score_transform=_softcap if softcap else None)[1]
     step = jax.value_and_grad(loss, (0, 1))
     expected = jax.jit(step)(x, w, t)
 

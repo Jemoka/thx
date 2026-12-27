@@ -42,21 +42,29 @@ class FlexTape(ABC):
         """
 
     @classmethod
-    def input_signatures(
+    def match_inputs(
         cls, producers: Mapping[core.Var, core.JaxprEqn]
     ) -> Iterable[tuple[Any, ...]]:
-        """Choose the shapes and dtypes to use when tracing ``match``.
+        """Given the operations in a function, return inputs to try with ``match``.
 
-        By default, try each distinct input type in every argument position.
-        Rules with many arguments can use the operations in the function
-        to skip impossible combinations. The visitor still checks the full
-        expression before replacing it.
+        FlexTape gives you a mapping from each JAX variable (``core.Var``)
+        to the operation that produced it (``core.JaxprEqn``).
+
+        Yield one tuple per call you want FlexTape to try. For example,
+        for ``match(x, y)``, write ``yield x.aval, y.aval``. Each array's
+        ``.aval`` is a ``jax.core.ShapedArray`` describing its shape and dtype.
+        FlexTape uses these descriptions to trace ``match`` without array data.
+
+        The default tries every combination of input shapes and dtypes.
+        Override this method to skip combinations you know cannot match.
 
         Args:
-            producers: Maps each visible result to the operation that made it.
+            producers: Maps each result to its operation. Read the operation's
+                inputs from ``producers[result].invars``.
 
         Returns:
-            One tuple of JAX array types per call to ``match``, in argument order.
+            An iterable of tuples, with one abstract value per argument
+            in the order ``match`` expects. For ``match(x)``, use ``(x.aval,)``.
         """
         types = dict.fromkeys(
             v.aval

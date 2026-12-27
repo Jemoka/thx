@@ -16,6 +16,56 @@ GROUND RULES: we are serious engineers writing serious code. This means that we 
 
 After writing I want you to be one of those JR rail operators that points to each hunk and calls out in context explicitly why each diff hunk follows each of these rules.
 
+## Recommended coding style
+
+### Keep the change small
+
+- Stick to the requested behavior. If a one-line change works, make it.
+  Leave unrelated cleanup, renames and refactors out of the diff.
+- Preserve the author's prose. When asked to fill a gap, edit that gap.
+- Read the [extension guide](docs/How-to/adding/extending/index.md) and
+  the closest implementation first. Use the narrowest existing override.
+  To swap a block's MLP, override `setup_mlp()` and declare the new child
+  in `components()`. Inherit `setup()` and `__call__()`.
+
+### Where does the code belong?
+
+- Keep one concept per module. Put behavior on the class that owns it.
+  Don't leave bare helpers at module scope, even with a leading `_`.
+- Follow `Block.setup()` when assembling child layers. It constructs
+  the normalizers inline and calls `self.setup_attention()` and
+  `self.setup_mlp()` for the parts subclasses can replace. For example,
+  `RoPEBlock` overrides `setup_attention()` and inherits `setup()`.
+- Keep a one-off calculation where it's used. Extract a method when
+  several callers need the same operation. Put genuinely independent,
+  reusable functions in `utils`. Keep them flat.
+- Share logic that should change together. A few repeated lines are fine
+  if sharing them would make two models depend on each other.
+- Keep the main computation readable from top to bottom. Group related
+  methods with dividers like `#### setup ####` and `#### forward ####`.
+  Use `#### public methods ####` and `#### private methods ####` when that
+  distinction helps. Inside a long method, mark distinct steps the same
+  way. A heading can save the reader a trip to a single-use helper.
+- Give related operations parallel names, like `setup_attention()` and
+  `setup_mlp()`. Keep intended extension points public. Reserve `_` for
+  implementation details. Spell out what a number counts and its units,
+  as in `NUM_TOKENS_PER_PROJECTION_CHUNK`.
+
+### Write for someone reading this code for the first time
+
+- Give every public function and method a Google-style docstring. Start
+  with one sentence saying what it does. Add `Args:`, `Returns:` and
+  `Raises:` as applicable. Use `Note:` for the math or a subtle constraint.
+- Explain what the caller needs to know. Name the axes in a shape, say
+  what `True` means in a mask, and document any keys you read from `**kwargs`.
+  For example, `padding_mask` has shape `[batch, length]` and `True` keeps a token.
+- Write comments in plain language. Explain why a step matters right
+  above it. For example, `# Left padding shouldn't advance token positions.`
+  Define unfamiliar terms once and reuse the same names.
+- For a nontrivial algorithm, open the module with the idea and a small
+  example using the actual API. Show the call and its result. Put the
+  full reference calculation and edge cases in tests.
+
 ## pre-done audit
 In addition to the point-and-call above, EVERY change should consider whether the change is a *experiment* or *infrastructure*. IN GENERAL, experiments should be private and infrastructure should be public unless the user says otherwise. To delineate these public/private boundaries, read once `disclosure.md` in the docs and audit your hunk changes against it.
 

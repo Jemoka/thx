@@ -55,6 +55,12 @@ class FlexTape(ABC):
         ``.aval`` is a ``jax.core.ShapedArray`` describing its shape and dtype.
         FlexTape uses these descriptions to trace ``match`` without array data.
 
+        Yield a variable itself to require that exact input. For example,
+        after verifying that a sort produced a permutation, yield the sort's
+        output variable. A different array of the same shape might contain
+        repeats. Both ``match`` and ``run`` receive the array. You can also
+        pass None for an absent optional argument.
+
         The default tries every combination of input shapes and dtypes.
         Override this method to skip combinations you know cannot match.
 
@@ -114,18 +120,30 @@ class FlexTape(ABC):
                 "symbolic_zeros",
             },
         }.get(pattern.primitive, set())
-        return cls._equal(
+        return cls.equal(
             {k: v for k, v in pattern.params.items() if k not in ignored},
             {k: v for k, v in candidate.params.items() if k not in ignored},
         )
 
     @classmethod
-    def _equal(cls, a: Any, b: Any) -> bool:
-        """Compare parameter values by following any calls to other JAX functions."""
+    def equal(cls, a: Any, b: Any) -> bool:
+        """Compare the settings JAX records for two operations.
+
+        A setting can be as simple as the axis of a sum or as large as
+        the function that runs inside a loop. For a function, compare
+        each operation and check that it reads the corresponding inputs.
+
+        Args:
+            a: A parameter value from the pattern traced by ``match``.
+            b: The corresponding value from the model.
+
+        Returns:
+            True if both values agree under this rule's comparison.
+        """
         if type(a) is not type(b):
             return False
         if isinstance(a, core.ClosedJaxpr):
-            return cls._equal(a.consts, b.consts) and cls._equal(a.jaxpr, b.jaxpr)
+            return cls.equal(a.consts, b.consts) and cls.equal(a.jaxpr, b.jaxpr)
         if isinstance(a, core.Jaxpr):
             if len(a.eqns) != len(b.eqns) or a.effects or b.effects:
                 return False
@@ -135,17 +153,17 @@ class FlexTape(ABC):
                     return False
                 names.update(zip(left, right, strict=True))
             for x, y in zip(a.eqns, b.eqns, strict=True):
-                if not cls.equivalent(x, y) or not cls._same_inputs(
+                if not cls.equivalent(x, y) or not cls.same_inputs(
                     names, x.invars, y.invars
                 ):
                     return False
                 names.update(zip(x.outvars, y.outvars, strict=True))
-            return cls._same_inputs(names, a.outvars, b.outvars)
+            return cls.same_inputs(names, a.outvars, b.outvars)
         if isinstance(a, dict):
-            return a.keys() == b.keys() and all(cls._equal(a[k], b[k]) for k in a)
+            return a.keys() == b.keys() and all(cls.equal(a[k], b[k]) for k in a)
         if isinstance(a, (tuple, list)):
             return len(a) == len(b) and all(
-                cls._equal(x, y) for x, y in zip(a, b, strict=True)
+                cls.equal(x, y) for x, y in zip(a, b, strict=True)
             )
         if a is b:
             return True
@@ -159,17 +177,33 @@ class FlexTape(ABC):
             return False
         return bool(a == b)
 
-    @classmethod
-    def _same_inputs(cls, names: dict[Any, Any], left: Any, right: Any) -> bool:
-        """Check that both operations read matching literals or corresponding variables."""
+    @staticmethod
+    def same_inputs(names: dict[Any, Any], left: Any, right: Any) -> bool:
+        """Check that two operations read the same inputs in the same order.
+
+        Separate traces give variables different names. If a pattern's
+        ``x`` corresponds to the model's ``y``, then ``x - 1`` matches
+        ``y - 1`` but fails to match ``1 - y``.
+
+        Args:
+            names: Maps variables from the first trace to the second.
+            left: Variables and literals read in the first trace.
+            right: Variables and literals read in the second trace.
+
+        Returns:
+            True if each variable has its expected counterpart and each
+            literal has the same JAX type and exact bits.
+        """
         if len(left) != len(right):
             return False
         for x, y in zip(left, right, strict=True):
             if isinstance(x, core.Literal):
+                # Separate traces can give the same scalar distinct JAX wrappers.
+                # Compare literals inside a call just as we do at the top level.
                 if (
                     not isinstance(y, core.Literal)
                     or x.aval != y.aval
-                    or not cls._equal(x.val, y.val)
+                    or np.asarray(x.val).tobytes() != np.asarray(y.val).tobytes()
                 ):
                     return False
             elif names.get(x) is not y:

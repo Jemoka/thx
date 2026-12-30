@@ -50,6 +50,20 @@ After writing I want you to be one of those JR rail operators that points to eac
   `setup_mlp()`. Keep intended extension points public. Reserve `_` for
   implementation details. Spell out what a number counts and its units,
   as in `NUM_TOKENS_PER_PROJECTION_CHUNK`.
+- **Private means private.** Never import an underscored name from
+  another module or reach through an object to use its private methods.
+  If a sibling needs an operation, give it a public name and a tutorial-quality
+  interface at that level of abstraction. If the details belong to the
+  implementation, expose the operation the caller needs and keep those
+  details inside the owner. Renaming a private import with `as` still
+  crosses that boundary.
+- Document shared interfaces for someone working on the calling module.
+  Explain when to use the operation, what goes in, what comes back and
+  which assumptions the caller must satisfy. Show a small call and its
+  expected result when the behavior takes more than a sentence to explain.
+- Name things for how the caller uses them. For a lookup table, name the
+  decision it helps the caller make. For example,
+  `WHICH_BODIES_TO_VISIT_FROM_JAXPR` tells the visitor where to recurse.
 
 ### Write for someone reading this code for the first time
 

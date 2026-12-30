@@ -53,7 +53,7 @@ def build_inference(batch_size: int = 1) -> EOSRegressionInference:
     inference.model = SimpleNamespace(sharding=ShardingPlan())
     inference.spec = SimpleNamespace(topology=SimpleNamespace(shard=ShardingPolicy()))
     inference.mesh = Mesh(
-        np.array(jax.devices()[:1]).reshape((1, 1)), (Axis.BATCH, Axis.SHARD)
+        np.array(jax.devices()[:1]).reshape((1, 1, 1)), (Axis.DATA, Axis.EXPERT, Axis.SHARD)
     )
     scalar_sharding = NamedSharding(inference.mesh, P())
     inference.state_sharding = DummyState(params=scalar_sharding)

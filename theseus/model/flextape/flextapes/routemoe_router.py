@@ -23,14 +23,12 @@ class ReuseTopScores(FlexTape):
     (v,I)=\operatorname{TopK}(x,k),\qquad v_j=x_{I_j}.
     $$
 
-    The model discards the scores and uses the positions to read them again from
+    A router can discard the scores and use the positions to read them again from
     $x$. This FlexTape uses the scores that JAX already returned. JAX records
     $k$ as a constant. This rule matches eight choices by default. A subclass
     can set ``k`` to match a different number.
 
     References:
-        ``theseus.model.moe.base.MoE._select_experts`` gathers
-        the selected logits before applying softmax.
         [jax.lax.top_k](https://docs.jax.dev/en/latest/_autosummary/jax.lax.top_k.html)
         documents the paired values and indices.
     """
@@ -92,13 +90,12 @@ class ReuseTopFourScores(ReuseTopScores):
     v=(x_{I_1},x_{I_2},x_{I_3},x_{I_4}).
     $$
 
-    The model uses the four positions to read the scores a second time. This
+    The input graph uses the four positions to read the scores a second time. This
     FlexTape takes the four values that JAX already returned. It skips that
     second read without changing which experts receive the token.
 
     References:
-        ``theseus.model.moe.base.MoE._select_experts`` gathers
-        the selected logits before applying softmax.
+        ``ReuseTopScores.match`` gathers the selected logits by index.
     """
 
     k = 4
@@ -121,8 +118,7 @@ class ReplaySelectedScores(ReuseTopScores):
     extra arithmetic for less memory.
 
     References:
-        ``theseus.model.moe.base.MoE._select_experts`` gathers
-        the selected logits before applying softmax.
+        ``ReuseTopScores.match`` gathers the selected logits by index.
         [jax.checkpoint](https://docs.jax.dev/en/latest/_autosummary/jax.checkpoint.html)
         describes recomputation during backpropagation.
     """
@@ -232,8 +228,7 @@ class SparseScoreGradients(ReplaySelectedScores):
     differentiation and can change rounding.
 
     References:
-        ``theseus.model.moe.base.MoE._select_experts`` gathers
-        the selected logits before applying softmax.
+        ``ReuseTopScores.match`` gathers the selected logits by index.
     """
 
     _sparse = True
@@ -260,8 +255,8 @@ class NormalizeSelectedScores(ReplaySelectedScores):
     weights can round differently.
 
     References:
-        ``theseus.model.moe.shared.SharedGatedMoE._select_experts``
-        ranks probabilities and renormalizes the winners.
+        ``ReplaySelectedScores.match`` describes the graph that ranks
+        probabilities and renormalizes the winners.
     """
 
     _probabilities = True
@@ -292,8 +287,8 @@ class SparseProbabilityGradients(NormalizeSelectedScores):
     differentiating the full softmax.
 
     References:
-        ``theseus.model.moe.shared.SharedGatedMoE._select_experts``
-        ranks probabilities and renormalizes the winners.
+        ``ReplaySelectedScores.match`` describes the graph that ranks
+        probabilities and renormalizes the winners.
     """
 
     _sparse = True
@@ -321,8 +316,8 @@ class SparseFourProbabilityGradients(SparseProbabilityGradients):
     differentiation. Rounding can differ from differentiating the full softmax.
 
     References:
-        ``theseus.model.moe.shared.SharedGatedMoE._select_experts``
-        ranks probabilities and renormalizes the winners.
+        ``ReplaySelectedScores.match`` describes the graph that ranks
+        probabilities and renormalizes the winners.
     """
 
     k = 4

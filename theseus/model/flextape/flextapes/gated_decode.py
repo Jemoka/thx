@@ -1,15 +1,15 @@
 """Avoid padded expert inputs when decoding short batches."""
 
 from collections.abc import Iterable, Mapping
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 from jax.extend import core
 
 from theseus.model.flextape import FlexTape
-from theseus.model.moe.base import MoE
+
+from .routemoe_layout import Layout
 
 Array = jax.Array
 
@@ -18,8 +18,8 @@ class ActiveExperts(FlexTape):
     r"""Read only the matrices chosen by the router.
 
     During generation, the router may send a token to just a few experts.
-    The usual implementation pads every expert's input to the same length,
-    so even an idle expert multiplies rows of zeros by its matrices.
+    A fixed-capacity graph pads every expert's input to the same length.
+    Even an idle expert then multiplies rows of zeros by its matrices.
 
     This rule looks up the gate, up and down matrices $G$, $U$ and $D$ for
     each requested expert $e$ and applies them to the token row $x$. The
@@ -44,8 +44,8 @@ class ActiveExperts(FlexTape):
     uses the original padded calculation.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` determines which
-        requests fit. ``theseus.model.layers.mlp.QwenMLP`` defines the expert.
+        ``GatherTokens.match`` determines which requests fit.
+        ``theseus.model.layers.mlp.QwenMLP`` defines the expert.
     """
 
     NICE = -17
@@ -121,14 +121,11 @@ class ActiveExperts(FlexTape):
         Returns:
             The weighted sum of expert outputs for every token.
         """
-        rows, valid, experts, slots, tokens, rates, keep = ActiveExperts._pack(
-            x, weights, ids, g.shape[0]
-        )
-        outputs = jnp.where(valid, ActiveExperts._project(rows, g, u, d), 0)
-        owner = cast(MoE, SimpleNamespace(num_experts=g.shape[0]))
-        return MoE._combine_expert_outputs(
-            owner, outputs, experts, slots, tokens, rates, keep, ids.shape[0]
-        ).reshape(x.shape)
+        tokens = x.reshape(-1, x.shape[-1])
+        buffer = jnp.zeros((len(g), len(tokens), x.shape[-1]), dtype=x.dtype)
+        rows, source, layout = Layout.pack(tokens, ids, buffer)
+        outputs = ActiveExperts._project(rows, g, u, d)
+        return layout.combine(outputs, weights, source).reshape(x.shape)
 
     @staticmethod
     @jax.custom_jvp
@@ -159,16 +156,6 @@ class ActiveExperts(FlexTape):
         return jax.lax.dot_general(jax.vmap(jax.nn.silu)(gate) * up, d, dims)
 
     @staticmethod
-    def _pack(
-        x: Array, weights: Array, ids: Array, count: int
-    ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
-        """Use the model's stable routing order and capacity of one slot per token."""
-        owner = cast(MoE, SimpleNamespace(num_experts=count))
-        return MoE._pack_assignments(
-            owner, x.reshape(-1, x.shape[-1]), weights, ids, ids.shape[0]
-        )
-
-    @staticmethod
     def _outputs(
         rows: Array, experts: Array, tokens: Array, g: Array, u: Array, d: Array
     ) -> Array:
@@ -181,12 +168,13 @@ class ActiveExperts(FlexTape):
         cls, x: Array, weights: Array, ids: Array, g: Array, u: Array, d: Array
     ) -> Array:
         """Combine the selected outputs in the original routing order."""
-        _, _, experts, _, tokens, rates, keep = cls._pack(x, weights, ids, g.shape[0])
         rows = x.reshape(-1, x.shape[-1])
-        values = cls._outputs(rows, experts, tokens, g, u, d)
-        updates = jnp.where(
-            keep[:, None], values * rates[:, None].astype(values.dtype), 0
-        )
+        layout = Layout.from_choices(ids, len(g), len(rows))
+        tokens = layout.order // ids.shape[1]
+        rates = weights.ravel()[layout.order]
+        values = cls._outputs(rows, layout.expert, tokens, g, u, d)
+        weighted = values * rates[:, None].astype(values.dtype)
+        updates = jnp.where(layout.keep[:, None], weighted, 0)
         return jnp.zeros_like(rows).at[tokens].add(updates).reshape(x.shape)
 
     @classmethod
@@ -226,8 +214,8 @@ class BroadcastExperts(ActiveExperts):
     original padded calculation for derivatives.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` reads
-        packed slots. This variant reads the original token rows instead.
+        ``GatherExpertGradients.match`` reads the packed slots.
+        This variant reads the original token rows.
     """
 
     @staticmethod
@@ -291,9 +279,8 @@ class CastSelected(ActiveExperts):
     padded calculation for derivatives.
 
     References:
-        ``theseus.model.moe.shared.SharedGatedMoE`` supplies the routed
-        experts. ``theseus.model.moe.base.MoE._pack_assignments`` determines
-        the retained assignments.
+        ``ActiveExperts.match`` describes the fixed-capacity computation.
+        This variant also recognizes casts on the expert matrices.
     """
 
     _cast_selected = True

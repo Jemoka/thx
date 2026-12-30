@@ -39,6 +39,7 @@ from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
 from theseus.model.utils import can_log_cache_overflow
 from theseus.job import CheckpointedJob, LoggingJob
+from theseus.base.axis import BATCH_AXES
 from theseus.base import Axis, ExecutionSpec, Node, PyTree
 from theseus.config import configure, current_config, field
 from theseus.data.datasets.dataset import ChatTemplate, ChatTurn
@@ -220,7 +221,9 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
     ) -> PyTree[NamedSharding]:
         assert self.spec.topology is not None
         plan = self.model.sharding
-        rules = plan._tp_x_zero if self.spec.topology.shard.fsdp else plan._tp
+        rules = (
+            plan.update_rules if self.spec.topology.shard.fsdp else plan.parameter_rules
+        )
 
         layouts = flax.linen.logical_to_mesh_sharding(  # type: ignore[attr-defined]
             flax.linen.get_partition_spec(state), self.mesh, rules=rules
@@ -431,11 +434,11 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
             # K/V projections are partitioned on N_ATTN -> Axis.SHARD. Cache
             # shape is (B, cache_len, heads, head_dim), so keep the head axis
             # tensor-sharded to avoid all-gathering KV inside decode.
-            P(Axis.BATCH, None, Axis.SHARD, None),  # type: ignore[no-untyped-call]
+            P(BATCH_AXES, None, Axis.SHARD, None),  # type: ignore[no-untyped-call]
         )
         cache_pad_sharding = NamedSharding(
             self.mesh,
-            P(Axis.BATCH, None),  # type: ignore[no-untyped-call]
+            P(BATCH_AXES, None),  # type: ignore[no-untyped-call]
         )
         replicated_sharding = NamedSharding(
             self.mesh,
@@ -443,11 +446,11 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         )
         token_sharding = NamedSharding(
             self.mesh,
-            P(Axis.BATCH),  # type: ignore[no-untyped-call]
+            P(BATCH_AXES),  # type: ignore[no-untyped-call]
         )
         out_sharding = NamedSharding(
             self.mesh,
-            P(Axis.BATCH, None),  # type: ignore[no-untyped-call]
+            P(BATCH_AXES, None),  # type: ignore[no-untyped-call]
         )
 
         def constrain_cache(cache: Any) -> Any:
@@ -842,7 +845,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         xs = xs.reshape(-1, local_batch, xs.shape[-1])
         masks = masks.reshape(-1, local_batch, masks.shape[-1])
 
-        data_pspec = P(None, Axis.BATCH, None)  # type: ignore[no-untyped-call]
+        data_pspec = P(None, BATCH_AXES, None)  # type: ignore[no-untyped-call]
         xs = multihost_utils.host_local_array_to_global_array(xs, self.mesh, data_pspec)
         masks = multihost_utils.host_local_array_to_global_array(
             masks, self.mesh, data_pspec
@@ -867,7 +870,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
             xs.sharding,
         )
 
-        chunk_pspec = P(None, Axis.BATCH, None)  # type: ignore[no-untyped-call]
+        chunk_pspec = P(None, BATCH_AXES, None)  # type: ignore[no-untyped-call]
         chunk_sharding = NamedSharding(self.mesh, chunk_pspec)
         jitted_chunk = self._get_rollout_chunk_jit(
             total_tokens,

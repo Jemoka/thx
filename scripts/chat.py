@@ -165,7 +165,7 @@ class ChatPretrained(Chat):
         self.state_sharding = flax.linen.logical_to_mesh_sharding(  # type: ignore[attr-defined]
             flax.linen.get_partition_spec(state_shapes),
             self.mesh,
-            rules=self.model.sharding._tp,
+            rules=self.model.sharding.parameter_rules,
         )
         self.state = jax.jit(make_state, out_shardings=self.state_sharding)(params)
 

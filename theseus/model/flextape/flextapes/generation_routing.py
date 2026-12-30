@@ -1,8 +1,6 @@
 """Keep the last routed token without changing which expert requests fit."""
 
 from functools import partial
-from inspect import unwrap
-from types import SimpleNamespace
 from typing import Any
 
 import jax
@@ -10,15 +8,15 @@ import jax.numpy as jnp
 from jax import Array, lax
 
 from theseus.model.flextape import FlexTape
-from theseus.model.moe.base import MoE
 from .generation import Graph, Inputs, SplitProjection
 from .generation_layers import TokenLayer
+from .routemoe_layout import Layout
 
 
 class LastRouted(FlexTape):
     r"""Apply just the experts selected by the last token of each prompt.
 
-    Each expert can accept only $c$ requests. The model considers prompts in batch
+    Each expert has $c$ slots in the input graph. It fills those slots in batch
     order, then tokens in prompt order, then each token's choices in order. A
     request $i$ for expert $e_i$ gets slot $r_i$, the number of earlier requests
     for that expert. For a final token $x$, its requests $I$ carry weights $w_i$.
@@ -35,9 +33,8 @@ class LastRouted(FlexTape):
     JAX uses the original calculation for derivatives.
 
     References:
-        theseus.model.moe.base.MoE._pack_assignments defines stable slot
-        order and overflow. Its _combine_expert_outputs method computes
-        the weighted sum.
+        ``GatherTokens.match`` defines the order in which slots fill.
+        ``GatherExpertGradients.match`` computes the weighted sum.
     """
 
     NICE = -18
@@ -50,24 +47,12 @@ class LastRouted(FlexTape):
         )
 
     @staticmethod
-    def _pack(x: Array, ids: Array, rates: Array, experts: int) -> Any:
-        """Reuse the model's stable ordering, capacity and overflow mask."""
-        owner = SimpleNamespace(num_experts=experts)
-        return unwrap(MoE._pack_assignments)(
-            owner,
-            x.reshape(-1, x.shape[-1]),
-            rates,
-            ids,
-            LastRouted._capacity(ids, experts),
-        )
-
-    @staticmethod
-    def _combine(x: Array, values: Array, meta: tuple[Array, ...]) -> Array:
-        """Scatter weighted expert outputs back into the original token order."""
-        output: Array = unwrap(MoE._combine_expert_outputs)(
-            None, values, *meta, x.shape[0] * x.shape[1]
-        )
-        return output.reshape(x.shape)[:, -1:, :]
+    def _pack(x: Array, ids: Array, experts: int) -> tuple[Array, Array, Layout]:
+        """Give each expert its fixed number of slots in the input graph."""
+        rows = x.reshape(-1, x.shape[-1])
+        capacity = LastRouted._capacity(ids, experts)
+        buffer = jnp.zeros((experts, capacity, x.shape[-1]), x.dtype)
+        return Layout.pack(rows, ids, buffer)
 
     @staticmethod
     @partial(jax.custom_jvp, nondiff_argnums=(0,))
@@ -95,7 +80,9 @@ class LastRouted(FlexTape):
             for eq in producers.values()
             if eq.primitive.name == "top_k" and eq.outvars[0].aval.ndim == 2
         }
-        for x in dict.fromkeys(v.aval for v in SplitProjection._last_rows(producers)):
+        for x in dict.fromkeys(
+            v.aval for v in SplitProjection.last_row_sources(producers)
+        ):
             # This router flattens batch and time in that order.
             if x.ndim != 3:
                 continue
@@ -135,9 +122,10 @@ class LastRouted(FlexTape):
         Returns:
             The final routed update in each sequence.
         """
-        rows, valid, *meta = LastRouted._pack(x, ids, rates, g.shape[0])
-        values = jnp.where(valid, TokenLayer.gated(rows, g, u, d), 0)
-        return LastRouted._combine(x, values, tuple(meta))
+        rows, tokens, layout = LastRouted._pack(x, ids, len(g))
+        values = TokenLayer.gated(rows, g, u, d)
+        output = layout.combine(values, rates, tokens)
+        return output.reshape(x.shape)[:, -1:, :]
 
     @classmethod
     def run(
@@ -265,8 +253,7 @@ class LastHistogram(LastRouted):
     expert appears twice. The table costs one count per prompt and expert.
 
     References:
-        theseus.model.moe.base.MoE._pack_assignments establishes the stable
-        order that the counts reproduce.
+        ``GatherTokens.match`` defines the arrival order these counts reproduce.
     """
 
     @staticmethod
@@ -303,7 +290,7 @@ class LastBankHistogram(LastBank, LastHistogram):
     tables and evaluates unrequested experts.
 
     References:
-        theseus.model.moe.base.MoE._pack_assignments defines the slot limit.
+        LastRouted defines the slot limit.
         LastHistogram provides the counts and LastBank computes the table.
     """
 
@@ -327,8 +314,8 @@ class LastExpertSlots(LastRouted):
     them.
 
     References:
-        theseus.model.moe.base.MoE._combine_expert_outputs performs the
-        full gather, weighting and scatter that this rule shortens.
+        ``GatherExpertGradients.match`` gathers, weights and scatters
+        outputs for all tokens.
     """
 
     @staticmethod
@@ -343,8 +330,8 @@ class LastExpertSlots(LastRouted):
         d: Array,
     ) -> Array:
         """Read each final token's slot from the original expert outputs."""
-        rows, valid, *_ = LastRouted._pack(x, ids, rates, g.shape[0])
-        bank = jnp.where(valid, TokenLayer.gated(rows, g, u, d), 0)
+        rows, _, _ = LastRouted._pack(x, ids, len(g))
+        bank = TokenLayer.gated(rows, g, u, d)
         return bank[expert, jnp.minimum(rank, rows.shape[1] - 1)]
 
 
@@ -367,8 +354,8 @@ class LastExpertMatrices(LastRouted):
     still processes every final token.
 
     References:
-        theseus.model.moe.base.MoE._pack_assignments gives each request
-        its slot. Its _combine_expert_outputs method restores token order.
+        ``GatherTokens.match`` gives each request its slot.
+        ``GatherExpertGradients.match`` restores token order.
     """
 
     @classmethod
@@ -377,14 +364,17 @@ class LastExpertMatrices(LastRouted):
     ) -> Array:
         """Put final results into the original slots, masking all overflow."""
         batch, length, width = x.shape
-        rows, _, *meta = LastRouted._pack(x, ids, rates, g.shape[0])
-        expert, slot, token, _, keep = meta
+        capacity = LastRouted._capacity(ids, len(g))
+        layout = Layout.from_choices(ids, len(g), capacity)
+        token = layout.order // ids.shape[1]
         selected = jnp.nonzero(token % length == length - 1, size=batch * ids.shape[1])[
             0
         ]
-        chosen = expert[selected]
+        chosen = layout.expert[selected]
         tail = jnp.broadcast_to(x[:, -1], (g.shape[0], batch, width))
         values = TokenLayer.gated(tail, g, u, d)[chosen, token[selected] // length]
-        kept = jnp.where(keep[selected, None], values, 0)
-        packed = jnp.zeros_like(rows).at[chosen, slot[selected]].add(kept)
-        return LastRouted._combine(x, packed, tuple(meta))
+        kept = jnp.where(layout.keep[selected, None], values, 0)
+        rows = jnp.zeros((len(g), capacity, width), x.dtype)
+        packed = rows.at[chosen, layout.slot[selected]].add(kept)
+        output = layout.combine(packed, rates, token)
+        return output.reshape(x.shape)[:, -1:, :]

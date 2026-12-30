@@ -3,12 +3,16 @@ A theseus nn module, which is nn module, execpt it asks you to
 dump all the types of constitutent parts so we can configure it.
 """
 
-from typing import Type, List, Any
+from typing import TYPE_CHECKING, Type, List, Any
 from flax.linen import Module as nn
 import jax.numpy as jnp
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import field
+
+if TYPE_CHECKING:
+    from theseus.training.base import BaseTrainer
+
 
 DTYPE_MAP = {
     "float32": jnp.float32,
@@ -45,6 +49,20 @@ class Module(nn):
     @property
     def _activation_dtype(self) -> Any:
         return self._parse_dtype(self.activation_dtype)
+
+    @property
+    def affinity(self) -> "type[BaseTrainer[Any, Any]] | None":
+        """Declare which trainer can update this model.
+
+        Returns:
+            The required trainer class, or None to allow any trainer.
+            A subclass of the required trainer also qualifies.
+
+        Note:
+            A trainer checks its top-level model once during initialization.
+            A restriction on a child layer has no effect on its parent.
+        """
+        return None
 
     @property
     def sharding(self) -> ShardingPlan:

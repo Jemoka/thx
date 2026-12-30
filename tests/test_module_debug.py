@@ -232,7 +232,7 @@ def test_trainer_default_trace_and_override(experiment):
     trainer.model = e.model
     trainer._debug_config = e.config
     trainer.mesh = Mesh(
-        np.array(jax.devices()).reshape(-1, 1), (Axis.BATCH, Axis.SHARD)
+        np.array(jax.devices()).reshape(-1, 1, 1), (Axis.DATA, Axis.EXPERT, Axis.SHARD)
     )
     trainer.local_replicas = jax.local_device_count()
     trainer.per_device_batch_size = 2
@@ -250,7 +250,7 @@ def test_trainer_default_trace_and_override(experiment):
         assert inputs.x.shape == (per_step, 3)
         np.testing.assert_array_equal(inputs.x, local[:per_step])
         assert inputs.x.sharding.is_equivalent_to(
-            NamedSharding(trainer.mesh, P(Axis.BATCH, None)), 2
+            NamedSharding(trainer.mesh, P(Axis.DATA, None)), 2
         )
         assert trainer.forward.call_args.args[1] is params
         assert trainer.state is state

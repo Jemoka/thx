@@ -118,7 +118,13 @@ nav:
           - Backend Selection: How-to/adding/extending/attention/dwim.md
           - Backend: How-to/adding/extending/attention/backend.md
         - MLP: How-to/adding/extending/mlp.md
-        - Mixture of Experts: How-to/adding/extending/moe.md
+        - Mixture of Experts:
+          - Overview: How-to/adding/extending/moe/index.md
+          - Layer: How-to/adding/extending/moe/layer.md
+          - Expert: How-to/adding/extending/moe/expert.md
+          - Router: How-to/adding/extending/moe/router.md
+          - Training: How-to/adding/extending/moe/training.md
+          - Expert Parallelism: How-to/adding/extending/moe/parallelism.md
   - Design:
     - Overview: Design/index.md
     - Sharp Edges: Design/sharp.md

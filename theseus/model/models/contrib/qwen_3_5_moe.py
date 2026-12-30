@@ -46,8 +46,8 @@ class Qwen3_5MoE(Qwen3_5):
         "architecture/linear_num_value_heads", default=32
     )
     # MoE
-    num_experts: int = field("architecture/num_experts", default=256)
-    num_experts_per_tok: int = field("architecture/num_experts_per_tok", default=8)
+    num_experts: int = field("architecture/moe/n_experts", default=256)
+    num_experts_per_tok: int = field("architecture/moe/n_experts_per_token", default=8)
     moe_intermediate_size: int = field(
         "architecture/moe_intermediate_size", default=512
     )
@@ -119,8 +119,10 @@ class Qwen3_5MoE(Qwen3_5):
         hf_model.eval()
         text_cfg = getattr(hf_model.config, "text_config", hf_model.config)
         arch = _arch_from_hf(text_cfg, param_dtype, activation_dtype)
-        arch.num_experts = int(text_cfg.num_experts)
-        arch.num_experts_per_tok = int(text_cfg.num_experts_per_tok)
+        arch.moe = {
+            "n_experts": int(text_cfg.num_experts),
+            "n_experts_per_token": int(text_cfg.num_experts_per_tok),
+        }
         arch.moe_intermediate_size = int(text_cfg.moe_intermediate_size)
         arch.shared_expert_intermediate_size = int(
             text_cfg.shared_expert_intermediate_size

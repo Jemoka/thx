@@ -16,7 +16,31 @@ from theseus.data.datasets import DatasetComponent
 from theseus.training.flywheel.strategy import Sampling
 from theseus.training.contrastive import ContrastiveTrainer, ContrastiveTrainState
 from theseus.training.kl_divergence import KLDivergenceTrainer, KLDivergenceTrainState
-from tests.test_stack_e2e import TinyModel
+from tests.test_stack_e2e import RestoreOnlyTinyTrainer, TinyModel, TinyTrainer
+
+
+def test_model_affinity_checks_the_top_level_trainer(tmp_path_factory, monkeypatch):
+    """Reject the wrong trainer and allow a subclass to open a new store."""
+    class RestrictedModel(TinyModel):
+        @property
+        def affinity(self):
+            """Require the trainer used by this test model."""
+            return RestoreOnlyTinyTrainer
+
+    class Specialized(RestoreOnlyTinyTrainer):
+        MODEL = RestrictedModel
+
+    assert TinyModel().affinity is None
+    monkeypatch.setattr(TinyTrainer, "MODEL", RestrictedModel)
+    config = build(*Specialized.config())
+    config.training.batch_size = jax.device_count()
+    with configuration(config):
+        with pytest.raises(TypeError, match="RestrictedModel requires RestoreOnlyTinyTrainer.*got TinyTrainer"):
+            TinyTrainer(ExecutionSpec.local(str(tmp_path_factory.mktemp("invalid"))))
+
+        # A rejected job must release the embedded store before opening another.
+        trainer = Specialized(ExecutionSpec.local(str(tmp_path_factory.mktemp("valid"))))
+        trainer.finish()
 
 
 class LocalData(DatasetComponent):

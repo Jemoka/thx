@@ -12,6 +12,16 @@ if TYPE_CHECKING:
 
 
 def edit_fields(editor: "Configurator", resources: bool = False) -> None:
+    """Prompt for a field and save its new value after validation.
+
+    Args:
+        editor: Configurator holding the document to update.
+        resources: Edit execution resources and sharding settings instead
+            of job configuration fields.
+
+    Raises:
+        ValueError: If no field matches the filter or the value is invalid.
+    """
     fields: dict[str, Any]
     if resources:
         fields = {
@@ -24,6 +34,7 @@ def edit_fields(editor: "Configurator", resources: bool = False) -> None:
                     "execution.cpus": None,
                     "execution.minimum_memory": None,
                     "execution.sharding.tp": 1,
+                    "execution.sharding.ep": 1,
                     "execution.sharding.fsdp": False,
                     "execution.sharding.zero": True,
                     "execution.sharding.activation_checkpointing": False,
@@ -64,7 +75,12 @@ def edit_fields(editor: "Configurator", resources: bool = False) -> None:
         candidate.execution.chips = [
             SUPPORTED_CHIPS[chip].name for chip in candidate.execution.chips
         ]
-    if key in ("execution.gpus", "execution.cpus", "execution.sharding.tp"):
+    if key in (
+        "execution.gpus",
+        "execution.cpus",
+        "execution.sharding.tp",
+        "execution.sharding.ep",
+    ):
         minimum = 0 if key == "execution.gpus" else 1
         number = OmegaConf.select(candidate, key)
         if not isinstance(number, int) or isinstance(number, bool) or number < minimum:

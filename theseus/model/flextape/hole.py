@@ -8,12 +8,20 @@ from jax.interpreters import ad, batching, mlir
 
 T = TypeVar("T")
 
-_hole: Any = core.Primitive("flextape_hole")
-_hole.def_impl(lambda x: x)
-_hole.def_abstract_eval(lambda x: x)
-ad.primitive_jvps[_hole] = lambda primals, tangents: (_hole.bind(*primals), tangents[0])
-batching.primitive_batchers[_hole] = lambda values, axes: (_hole.bind(*values), axes[0])
-mlir.register_lowering(_hole, lambda ctx, x: [x])
+# The visitor recognizes this primitive by identity. Use hole(value) in
+# model code so JAX marks every array in the tree.
+hole_p: Any = core.Primitive("flextape_hole")
+hole_p.def_impl(lambda x: x)
+hole_p.def_abstract_eval(lambda x: x)
+ad.primitive_jvps[hole_p] = lambda primals, tangents: (
+    hole_p.bind(*primals),
+    tangents[0],
+)
+batching.primitive_batchers[hole_p] = lambda values, axes: (
+    hole_p.bind(*values),
+    axes[0],
+)
+mlir.register_lowering(hole_p, lambda ctx, x: [x])
 
 
 def hole(value: T) -> T:
@@ -28,4 +36,4 @@ def hole(value: T) -> T:
     Returns:
         The same value. JAX removes the marker during compilation.
     """
-    return cast(T, jax.tree.map(_hole.bind, value))
+    return cast(T, jax.tree.map(hole_p.bind, value))

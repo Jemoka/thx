@@ -3,7 +3,9 @@ a very basic trainer
 """
 
 import copy
+import inspect
 import time
+from collections.abc import Mapping
 from functools import cached_property, partial
 from dataclasses import asdict, dataclass, is_dataclass
 from pprint import pformat
@@ -39,7 +41,7 @@ import optax
 from loguru import logger
 
 from theseus.base import ExecutionSpec, Node
-from theseus.base.axis import ParameterShardingContext
+from theseus.base.axis import BATCH_AXES, ParameterShardingContext
 from theseus.job import BasicJob, CometLoggingJob, RestoreableJob
 from theseus.config import field, configure, configuration, current_config
 from theseus.data.datasets import DatasetComponent
@@ -49,7 +51,7 @@ from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
 from theseus.model.debug import Debugger
 
-from theseus.base import PyTree, Axis, Topology
+from theseus.base import PyTree, Topology
 from theseus.training.profiler import Profiler
 from theseus.training.optimizers import AdamW, Optimizer
 from theseus.training.schedules import Schedule
@@ -218,8 +220,17 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         logger.info(f"CONFIG | \n{pformat(config_dump, sort_dicts=False)}\n")
         logger.debug("TRAINER | Initializing Topology")
         topology = self._init_topology(spec)
-        self.model  # Hydrate while the configuration context is active.
-        # Snapshot after hydration, from_pretrained patches its architecture in.
+        # The first read of self.model hydrates and caches the model while
+        # the configuration is active. BackbonedTrainer calls from_pretrained()
+        # here, so the snapshot below includes the checkpoint's architecture.
+        required = self.model.affinity
+        if required is not None and not isinstance(self, required):
+            # The parent job already opened its store and checkpoint manager.
+            super().finish()
+            raise TypeError(
+                f"{type(self.model).__name__} requires {required.__name__} "
+                f"or a subclass, got {type(self).__name__}"
+            )
         self._debug_config = copy.deepcopy(current_config())
         self.data_seed = int(jax_random.key_data(self.key)[-1])
         # For some reason GPU p2p calls can corrupt keys, replicate them
@@ -380,7 +391,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         # the model's declared ZERO sharding policy. This is true for both storage and updates.
         # Indeed parameters maybe gathered into all ranks, so we need the gradients
         # back into a zero-shapde thing.
-        optim_state_rules = plan._tp_x_zero if policy.zero else plan._tp
+        optim_state_rules = plan.update_rules if policy.zero else plan.parameter_rules
 
         ## training state *STORAGE* mapping ##
         # If we are using FSDP, then we store parameters according to mesh=(tp, zero) such that
@@ -388,7 +399,9 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         # we can gather into tp shards doring forward; if we are not, then we will just store it
         # using the TP order since during forward pass we save ourselves one reorganization into
         # the TP shape
-        parameter_storage_rules = optim_state_rules if policy.fsdp else plan._tp
+        parameter_storage_rules = (
+            optim_state_rules if policy.fsdp else plan.parameter_rules
+        )
         ## training state *FORWARD/BACKWARD* mapping ##
         # during forward/backward, we shard parameters logically into TP shards. OFC if TP is not
         # on, then this gathers into all ranks fully which is indeed what we want for
@@ -540,12 +553,28 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         *,
         sharding: ParameterShardingContext,
     ) -> Any:
-        """Pure inspection execution; state, batch and RNG are explicit inputs."""
+        """Run the original forward method so an inspection can read its layers.
+
+        Args:
+            state: Model parameters and the function that applies the model.
+            batch: One microbatch in the format expected by the trainer.
+            key: Random key for the forward pass.
+            sharding: Mesh and logical axis rules used during training.
+
+        Returns:
+            The result of the trainer's undecorated `forward` method.
+
+        Note:
+            An analysis might return a router's scores even though the
+            model only returns logits and a loss. FlexTape traces `forward`
+            separately. JAX would reject the scores if an inspection hook
+            carried them out of that inner trace.
+        """
         with (
             jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh),
             flax.linen.logical_axis_rules(sharding.parameter_fwdbwd_mapping),
         ):
-            return cls.forward(
+            return inspect.unwrap(cls.forward)(
                 state, cast(PyTree[jax.Array], state.params), batch, key=key
             )
 
@@ -608,7 +637,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         """Move host-local numpy batch to global arrays with standard sharding."""
         from typing import cast as type_cast
 
-        pspec = P(None, Axis.BATCH, None)  # type: ignore
+        pspec = P(None, BATCH_AXES, None)  # type: ignore
 
         def convert(arr: np.ndarray) -> jax.Array:
             result: jax.Array = multihost_utils.host_local_array_to_global_array(
@@ -680,9 +709,36 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         sharding: ParameterShardingContext,
         activation_checkpointing: bool = False,
     ) -> Tuple[jax.Array, PyTree[jax.Array], Any]:
-        """Backprop one micro-batch, returning (loss, grads, meta) scaled by 1/S.
+        """Differentiate the main loss and all named penalties for one microbatch.
 
-        Override to compute gradients another way, train_step accumulates them.
+        During the forward pass, a router can report a penalty for sending
+        too many tokens to the same expert. The layer chooses the weight
+        and gives the penalty a name.
+
+            self.sow("aux", "loss", {"router": 0.01 * imbalance})
+
+        Return just the main loss from `forward()`. The trainer adds every
+        reported penalty before computing gradients. For example, if two
+        routers report 0.02 and 0.03 and the main loss is 3.00, a step with
+        one microbatch logs 3.00 under `train/loss/main`, 0.05 under
+        `train/loss/router` and 3.05 under `train/loss`.
+
+        Args:
+            state: Current model and optimizer state.
+            params: Parameters in the precision used by the model.
+            batch: One microbatch with a leading batch dimension.
+            key: Random key for this forward pass.
+            accumulate_steps: Number of microbatches in the optimizer step.
+            sharding: Device mesh and parameter placement rules.
+            activation_checkpointing: True allows recomputing activations.
+
+        Returns:
+            The combined loss and gradients divided by `accumulate_steps`,
+            followed by the unscaled metrics and auxiliary data.
+
+        Raises:
+            ValueError: A loss term has no name, uses the reserved name
+                `main`, is not a real scalar, or conflicts with a loss metric.
         """
         payload = batch
 
@@ -700,7 +756,39 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                     key=key,
                     deterministic=False,
                 )
-            return loss / accumulate_steps, meta
+
+            # During the forward pass, each layer can call
+            # self.sow("aux", "loss", {"router": penalty}).
+            # Linen keeps those calls together under the layer's path.
+            # Add every penalty to the loss and log one total per name.
+            if any(k == "train/loss" or k.startswith("train/loss/") for k in meta):
+                raise ValueError("The trainer reserves train/loss and train/loss/*")
+            losses = {"main": loss}
+            reports = flax.traverse_util.flatten_dict(meta.get("aux", {}))  # type: ignore[no-untyped-call]
+            for path, calls in reports.items():
+                if path[-1] != "loss":
+                    continue
+                for terms in calls:
+                    if not isinstance(terms, Mapping):
+                        raise ValueError(
+                            "Each aux loss must map names to scalar values"
+                        )
+                    for name, value in terms.items():
+                        if not isinstance(name, str) or not name or name == "main":
+                            raise ValueError(
+                                "Use a nonempty auxiliary loss name other than 'main'"
+                            )
+                        term = jnp.asarray(value)
+                        if term.ndim or not jnp.isrealobj(term):
+                            raise ValueError(
+                                f"Auxiliary loss {name!r} must be a real scalar"
+                            )
+                        losses[name] = losses.get(name, 0.0) + term.astype(jnp.float32)
+
+            return sum(losses.values()) / accumulate_steps, {
+                **meta,
+                "train/loss": losses,
+            }
 
         with jax.named_scope("forward_backward"):
             (loss, meta), grads = jax.value_and_grad(loss_fn, has_aux=True)(
@@ -740,7 +828,8 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
 
         Returns:
             (updated_state, loss, scalars, grad_norm, aux).
-            Scalars are flat logging metrics from the final microbatch.
+            Each `train/loss/<name>` is averaged across all microbatches.
+            Other scalars come from the final microbatch.
             Each aux leaf has shape (S, *leaf_shape) in microbatch order.
             Repeated calls remain separate entries in the Flax tuple.
         """
@@ -801,9 +890,13 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
                 reduce, (grad_zero, jnp.array(0.0), key), batch
             )
 
-        # Keep the full step for trainer-specific updates, but log only the last microbatch.
+        # Each loss component should cover the same microbatches as the
+        # objective. Ordinary diagnostics still describe the last one.
         aux = metas.pop("aux", {})
+        losses = metas.pop("train/loss", {})
         scalars = jax.tree.map(lambda x: x[-1], metas)
+        for name, values in losses.items():
+            scalars[f"train/loss/{name}"] = jnp.mean(values, dtype=jnp.float32)
 
         grad_sum = jax.lax.with_sharding_constraint(  # type: ignore[no-untyped-call]
             grad_sum, parameter_update_sharding
@@ -919,7 +1012,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         self,
     ) -> Callable[..., Tuple[float, Dict[str, float]]]:
         batch = self._to_global(self._reshape_batch(self.batch("val")))
-        data_shard = NamedSharding(self.mesh, P(None, Axis.BATCH, None))  # type: ignore
+        data_shard = NamedSharding(self.mesh, P(None, BATCH_AXES, None))  # type: ignore
 
         assert self.spec.topology is not None
         replicated = NamedSharding(self.mesh, P())  # type: ignore[no-untyped-call]
@@ -972,6 +1065,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         # --- for tracing Batch for layout
         # v
         batch: PyTree[jax.Array] | None = None,
+        **kwargs: Any,
     ) -> Callable[
         [
             train_state.TrainState,
@@ -981,14 +1075,17 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         ],
         Tuple[train_state.TrainState, jax.Array, Dict[str, jax.Array], jax.Array],
     ]:
-        data_shard = NamedSharding(self.mesh, P(None, Axis.BATCH, None))  # type: ignore
+        data_shard = NamedSharding(self.mesh, P(None, BATCH_AXES, None))  # type: ignore
         assert self.spec.topology is not None
+        # Bind a subclass's settings here so the compiled step can outlive
+        # the trainer without keeping its data loaders or optimizer alive.
         step = partial(
             self.train_step,
             sharding=self.sharding_context,
             dtype=self.args.activation_dtype,
             fsdp=self.spec.topology.shard.fsdp,
             activation_checkpointing=self.spec.topology.shard.activation_checkpointing,
+            **kwargs,
         )
 
         # Subclasses can use aux from super().train_step() to update state

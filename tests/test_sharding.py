@@ -13,12 +13,18 @@ import numpy as np
 import optax
 import pytest
 
+from tests.test_moe_kernels import assert_moe_close, simulated_device
+from tests.test_moe_parallel import assert_expert_exchange
+from theseus.analysis.trace import AnalysisTrace
+from theseus.base.axis import BATCH_AXES
 from theseus.base import Axis, ShardingPlan, ShardingPolicy, SUPPORTED_CHIPS, Topology
 from theseus.checkpoint import CheckpointManager
 from theseus.inference.base import InferenceJob
 from theseus.model.module import Module
 from theseus.model import models
-from theseus.model.axes import Axes, get_local_size_for
+from theseus.model.block import Block
+from theseus.model.moe import MoE
+from theseus.model.axes import Axes, get_local_size_for, model_axis_rules
 from theseus.config import build, configuration, configure
 from theseus.training.base import BaseTrainer
 from theseus.training.optimizers import AdamW, Muon
@@ -131,7 +137,7 @@ def test_updates_match_replicated_ddp(trainer_factory, optimizer, tp, zero, fsdp
     }
     runs = []
     for t in (baseline, trainer):
-        batch = jax.device_put(host, NamedSharding(t.mesh, P(None, Axis.BATCH, None)))
+        batch = jax.device_put(host, NamedSharding(t.mesh, P(None, BATCH_AXES, None)))
         t.dropout_key = jax.random.PRNGKey(9)
         t.accumulate_steps = 2
         step = t._make_train_step(batch if t is trainer else None)
@@ -151,13 +157,13 @@ def test_updates_match_replicated_ddp(trainer_factory, optimizer, tp, zero, fsdp
         assert_values(outputs[0], outputs[1])
         assert_values(trainer.state.params, baseline.state.params)
         assert_values(trainer.state.opt_state, baseline.state.opt_state)
-    expected = P(None, (Axis.SHARD, Axis.BATCH)) if fsdp else P(None, Axis.SHARD)
+    expected = P(None, (Axis.SHARD, *BATCH_AXES)) if fsdp else P(None, Axis.SHARD)
     assert trainer.state.params["kernel"].value.sharding.spec == expected
     assert trainer.state.params["bias"].sharding.is_fully_replicated
     for path, leaf in jax.tree_util.tree_flatten_with_path(trainer.state.opt_state)[0]:
         if "kernel" in jax.tree_util.keystr(path) and leaf.shape == (8, 8):
             assert leaf.sharding.spec == (
-                P(None, (Axis.SHARD, Axis.BATCH)) if zero else P(None, Axis.SHARD)
+                P(None, (Axis.SHARD, *BATCH_AXES)) if zero else P(None, Axis.SHARD)
             )
 
 
@@ -176,7 +182,7 @@ def test_checkpointing_preserves_updates(trainer_factory, fsdp, dtype, accumulat
     runs = []
     for trainer in (baseline, bounded):
         trainer.args.activation_dtype = dtype
-        batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
+        batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)))
         runs.append((trainer, trainer._make_train_step(), batch))
     for trainer, step, batch in runs:
         graph = str(jax.make_jaxpr(step)(
@@ -228,7 +234,7 @@ def test_muon_factored_moments_drop_reduced_axis(trainer_factory, rows, columns)
             "y": np.zeros((1, 4, columns), np.float32),
             "padding_mask": np.ones((1, 4, columns), np.int32),
         },
-        NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)),
+        NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)),
     )
     step = trainer._make_train_step()
     hlo = step.lower(trainer.state, batch, jax.random.PRNGKey(0), 1).compile().as_text()
@@ -240,7 +246,7 @@ def test_muon_factored_moments_drop_reduced_axis(trainer_factory, rows, columns)
         ) and "kernel" in jax.tree_util.keystr(path):
             assert leaf.shape == ((rows, 1) if rows >= columns else (1, columns))
             assert leaf.sharding.spec == (
-                P(None, None) if rows >= columns else P(None, (Axis.SHARD, Axis.BATCH))
+                P(None, None) if rows >= columns else P(None, (Axis.SHARD, *BATCH_AXES))
             )
 
 
@@ -268,7 +274,7 @@ def test_fsdp_gathers_weights_for_inference(trainer_factory, tp):
     inference.block_size = 8
     inference.initialize()
     x = jax.device_put(
-        np.ones((4, 2), np.int32), NamedSharding(inference.mesh, P(Axis.BATCH, None))
+        np.ones((4, 2), np.int32), NamedSharding(inference.mesh, P(BATCH_AXES, None))
     )
     masks = jax.device_put(np.ones((4, 2), bool), x.sharding)
     generate = jax.jit(
@@ -340,7 +346,7 @@ def test_validation_uses_trainer_sharding_context(trainer_factory, policy):
     }
     results = []
     for current in (baseline, trainer):
-        data_sharding = NamedSharding(current.mesh, P(None, Axis.BATCH, None))
+        data_sharding = NamedSharding(current.mesh, P(None, BATCH_AXES, None))
         batch = jax.device_put(host, data_sharding)
         validate = jax.jit(
             partial(current.val_step, sharding=current.sharding_context, fsdp=current.spec.topology.shard.fsdp),
@@ -376,9 +382,10 @@ def test_train_step_keeps_each_aux_emission_until_the_trainer_consumes_it(traine
     )
     x = np.arange(96, dtype=np.float32).reshape(3, 4, 8)
     batch = {"x": x, "y": x, "padding_mask": np.ones_like(x, dtype=np.int32)}
-    _, _, scalars, _ = trainer._make_train_step()(
+    _, loss, scalars, _ = trainer._make_train_step()(
         trainer.state, batch, jax.random.PRNGKey(9), 3
     )
+    np.testing.assert_allclose(scalars.pop("train/loss/main"), loss, rtol=1e-6)
     assert scalars == {
         "first": x[-1, 0, 0],
         "first_emission": x[0, 0, 0],
@@ -402,7 +409,7 @@ def test_validation_stacks_aux_and_saves_final_diagnostics(trainer_factory, micr
     mask = np.ones_like(x, dtype=np.int32)
     mask[::2, :, 4:] = 0
     host = {"x": x, "y": np.full_like(x, 0.2), "padding_mask": mask}
-    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
+    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)))
     validate = partial(trainer.val_step, sharding=trainer.sharding_context)
     loss_sum, count, scalars, meta = jax.jit(validate)(trainer.state, batch)
     assert scalars == {"first": x[-1, 0, 0]}
@@ -445,7 +452,7 @@ def test_compiled_steps_do_not_retain_trainer_and_donate_state(trainer_factory):
     trainer = trainer_factory(ShardingPolicy(tp=2, fsdp=True))
     state = trainer.state
     context = trainer.sharding_context
-    data_sharding = NamedSharding(trainer.mesh, P(None, Axis.BATCH, None))
+    data_sharding = NamedSharding(trainer.mesh, P(None, BATCH_AXES, None))
     batch = jax.device_put(
         {
             "x": np.ones((1, 4, 8), np.float32),
@@ -496,7 +503,7 @@ def test_new_context_retraces_without_mutating_existing_step(trainer_factory):
             "y": np.zeros((1, 4, 8), np.float32),
             "padding_mask": np.ones((1, 4, 8), np.int32),
         },
-        NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)),
+        NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)),
     )
     key = jax.random.PRNGKey(9)
     original = trainer._make_train_step()
@@ -526,13 +533,13 @@ def test_new_context_retraces_without_mutating_existing_step(trainer_factory):
 )
 def test_gpt_subclasses_preserve_embedding_zero_rules(model_class):
     plan = model_class().sharding
-    assert dict(plan._tp)[Axes.VOCAB.value] is None
-    assert dict(plan._tp_x_zero)[Axes.VOCAB.value] == Axis.BATCH
-    assert dict(plan._tp_x_zero)[Axes.BLOCK_SIZE.value] == Axis.BATCH
+    assert dict(plan.parameter_rules)[Axes.VOCAB.value] is None
+    for name in (Axes.VOCAB.value, Axes.BLOCK_SIZE.value):
+        assert nn.logical_to_mesh_axes((name,), rules=plan.update_rules) == P(BATCH_AXES)
     # Every TP dimension must also keep its optimizer-state partition.
     for axis, physical in plan.tp:
         if physical == Axis.SHARD:
-            assert dict(plan._tp_x_zero)[axis] == (Axis.SHARD, Axis.BATCH)
+            assert nn.logical_to_mesh_axes((axis,), rules=plan.update_rules) == P((Axis.SHARD, *BATCH_AXES))
 
 
 @pytest.mark.parametrize(
@@ -567,7 +574,7 @@ def test_gpt_embedding_storage_and_updates(trainer_factory, policy, activation_c
         for current in (baseline, trainer):
             step = current._make_train_step()
             batch = jax.device_put(
-                host, NamedSharding(current.mesh, P(None, Axis.BATCH, None))
+                host, NamedSharding(current.mesh, P(None, BATCH_AXES, None))
             )
             for _ in range(2):
                 current.state, *_ = step(current.state, batch, jax.random.PRNGKey(4), 1)
@@ -576,7 +583,7 @@ def test_gpt_embedding_storage_and_updates(trainer_factory, policy, activation_c
         for name in ("wte", "wpe"):
             parameter = trainer.state.params[name].value
             assert parameter.sharding.spec == P(
-                Axis.BATCH if policy.fsdp else None, None
+                BATCH_AXES if policy.fsdp else None, None
             )
             moments = [
                 leaf
@@ -588,7 +595,7 @@ def test_gpt_embedding_storage_and_updates(trainer_factory, policy, activation_c
             assert moments
             for moment in moments:
                 assert moment.sharding.spec == P(
-                    Axis.BATCH if policy.zero else None, None
+                    BATCH_AXES if policy.zero else None, None
                 )
 
 
@@ -607,7 +614,7 @@ def test_compute_gradients_override_replaces_backprop(trainer_factory):
         "y": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
         "padding_mask": np.ones((2, 4, 8), dtype=np.int32),
     }
-    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)))
+    batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)))
     step = trainer._make_train_step()
     trainer.state, *_ = step(trainer.state, batch, jax.random.PRNGKey(9), 2)
     # 2 micro-batches of 1/S unit grads sum to 1, so SGD moves each weight by -lr.
@@ -634,3 +641,151 @@ def test_trainer_replicates_random_keys(tmp_path):
                     np.testing.assert_array_equal(shard.data, reference)
         finally:
             trainer.finish()
+
+
+@pytest.mark.parametrize("ep", [1, 2, 4])
+def test_expert_mesh_and_batch_rules(ep):
+    mesh = Topology.new(SUPPORTED_CHIPS["cpu"], ShardingPolicy(ep=ep)).mesh
+    assert mesh.axis_names == (Axis.DATA, Axis.EXPERT, Axis.SHARD)
+    assert mesh.shape[Axis.EXPERT] == ep
+    rules = model_axis_rules(models.GPT().sharding)
+    assert nn.logical_to_mesh_axes((Axes.BATCH.value,), rules) == P((Axis.DATA, Axis.EXPERT))
+    assert nn.logical_to_mesh_axes(
+        (Axes.N_EXPERT.value, Axes.BATCH.value), rules
+    ) == P(Axis.EXPERT, Axis.DATA)
+
+
+def test_model_can_choose_different_expert_dimensions():
+    plan = ShardingPlan(ep=[("local", Axis.EXPERT), ("shared", Axis.EXPERT)])
+    for rules in (plan.parameter_rules, plan.update_rules):
+        assert nn.logical_to_mesh_axes(("local",), rules) == P(Axis.EXPERT)
+        assert nn.logical_to_mesh_axes(("shared",), rules) == P(Axis.EXPERT)
+        assert nn.logical_to_mesh_axes(("local", "shared"), rules) == P(Axis.EXPERT, None)
+
+
+def test_expert_group_must_divide_replicas():
+    with pytest.raises(ValueError, match="ep=3 must divide replicas=2"):
+        Topology.new(SUPPORTED_CHIPS["cpu"], ShardingPolicy(tp=2, ep=3))
+
+
+@pytest.fixture
+def expert_gpt():
+    """Use the same single-block GPT and padded batch for both precision checks."""
+
+    class ExpertBlock(Block):
+        def setup_mlp(self):
+            return configure(MoE)
+
+    class ExpertGPT(models.GPT):
+        def setup_blocks(self):
+            return [configure(ExpertBlock)]
+
+    cfg = build(*models.GPT.gather(), MoE)
+    cfg.architecture.n_layers = 1
+    cfg.architecture.n_embd = 16
+    cfg.architecture.n_head = 4
+    cfg.architecture.vocab_size = 32
+    cfg.architecture.block_size = 8
+    cfg.architecture.pos_embed.type = "learned"
+    tokens = np.arange(32, dtype=np.int32).reshape(1, 4, 8)
+    host = {"x": tokens, "y": (tokens + 1) % 32, "padding_mask": tokens > 1}
+    return ExpertGPT, cfg, host
+
+
+def test_expert_parallel_gpt_inspection(trainer_factory, expert_gpt):
+    """Read a router's scores twice without leaking values from the training trace."""
+    model, cfg, host = expert_gpt
+    cfg.architecture.dtype.activation = "float32"
+
+    def read_scores(layer, inputs):
+        scores, _ = layer.route(inputs.x)
+        return inputs.x, scores
+
+    with configuration(cfg):
+        trainer = trainer_factory(
+            ShardingPolicy(ep=2, fsdp=True), model=configure(model)
+        )
+        inspect_router = AnalysisTrace(
+            partial(trainer.trace, sharding=trainer.sharding_context),
+            MoE,
+            lambda paths: paths[0],
+            read_scores,
+        )
+        batch = jax.tree.map(lambda x: x[0], trainer._to_global(host))
+        kernel = trainer.state.params["blocks_0"]["mlp"]["router"]["kernel"]
+        observed = []
+        for tokens in (batch["x"], batch["y"]):
+            x, scores = inspect_router(
+                trainer.state, dict(batch, x=tokens), jax.random.key(4)
+            )
+            probabilities = jax.nn.softmax(x @ kernel.astype(x.dtype))
+            expected, _ = jax.lax.top_k(probabilities, scores.shape[-1])
+            np.testing.assert_allclose(scores, expected, rtol=1e-5)
+            observed.append(scores)
+        assert not np.array_equal(*observed)
+
+
+@pytest.mark.parametrize("tp,fsdp", [(1, False), (1, True), (2, True)])
+def test_expert_parallel_gpt_update(trainer_factory, expert_gpt, tp, fsdp):
+    """Compare FP32 optimizer updates regardless of how XLA moves the rows."""
+    model, cfg, host = expert_gpt
+    cfg.architecture.dtype.activation = "float32"
+    with configuration(cfg):
+        reference = trainer_factory(ShardingPolicy(zero=False), model=configure(model))
+        parallel = trainer_factory(
+            ShardingPolicy(ep=2, tp=tp, fsdp=fsdp), model=configure(model)
+        )
+        results = []
+        for trainer in (reference, parallel):
+            batch = trainer._to_global(host)
+            assert batch["x"].sharding.spec == P(None, BATCH_AXES, None)
+            step = trainer._make_train_step()
+            args = (trainer.state, batch, jax.random.key(4), 1)
+            compiled = step.lower(*args).compile()
+            trainer.state, loss, _, norm = compiled(*args)
+            results.append((loss, norm, trainer.state.params, trainer.state.opt_state))
+        assert_values(*results)
+        params = parallel.state.params
+        kernel = params["blocks_0"]["mlp"]["experts"]["c_fc"]["kernel"].value
+        assert kernel.sharding.spec == P(
+            Axis.EXPERT, None, (Axis.SHARD, Axis.DATA) if fsdp else Axis.SHARD
+        )
+        if fsdp:
+            assert params["wte"].value.sharding.spec == P((Axis.DATA, Axis.EXPERT), None)
+
+
+@pytest.mark.skipif(jax.default_backend() != "cpu", reason="Inspect CPU token transfers")
+@pytest.mark.parametrize("tp,fsdp", [(1, False), (1, True), (2, True)])
+@pytest.mark.parametrize("simulated_device", ["h100"], indirect=True)
+def test_expert_parallel_gpt_dispatch(
+    trainer_factory, expert_gpt, tp, fsdp, simulated_device
+):
+    """Check both fused BF16 projections inside GPT and compare every gradient."""
+    model, cfg, host = expert_gpt
+    # Fit a local projection tile even when two ranks split the hidden features.
+    # Keep four features per attention head, as in the FP32 test.
+    cfg.architecture.n_embd = 64
+    cfg.architecture.intermediate_size = 128
+    cfg.architecture.n_head = 16
+    cfg.architecture.dtype.activation = "bfloat16"
+    with configuration(cfg):
+        results = []
+        for ep in (1, 2):
+            policy = ShardingPolicy(ep=ep, tp=tp, fsdp=fsdp)
+            trainer = trainer_factory(policy, model=configure(model))
+            # compute_gradients consumes a single microbatch. Compare before
+            # Adam can amplify small differences in nearly zero gradients.
+            batch = jax.tree.map(lambda x: x[0], trainer._to_global(host))
+            compute = jax.jit(
+                partial(
+                    trainer.compute_gradients,
+                    accumulate_steps=1,
+                    sharding=trainer.sharding_context,
+                )
+            )
+            args = (trainer.state, trainer.state.params, batch, jax.random.key(4))
+            traced = compute.trace(*args)
+            assert_expert_exchange(traced.jaxpr.jaxpr, cfg.architecture, ep, tp)
+            loss, gradients, _ = traced.lower().compile()(*args)
+            results.append((loss, gradients))
+        assert_moe_close(*results)

@@ -71,7 +71,9 @@ class LastRow(TokenLayer, FlexTape):
         Yields:
             The layer inputs with shapes compatible with that slice.
         """
-        for x in dict.fromkeys(v.aval for v in SplitProjection._last_rows(producers)):
+        for x in dict.fromkeys(
+            v.aval for v in SplitProjection.last_row_sources(producers)
+        ):
             yield from cls._arguments(producers, x)
 
     @staticmethod

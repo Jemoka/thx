@@ -39,7 +39,8 @@ from jax.experimental import multihost_utils
 from jax.sharding import NamedSharding, PartitionSpec as P
 from loguru import logger
 
-from theseus.base import Axis, ExecutionSpec, Node
+from theseus.base.axis import BATCH_AXES
+from theseus.base import ExecutionSpec, Node
 
 from theseus.config import field, configure
 from theseus.inference.base import InferenceJob, M
@@ -544,7 +545,7 @@ class EncodingEvaluation(Evaluation):
         )
 
         # Create global arrays
-        data_pspec = P(None, Axis.BATCH, None)  # type: ignore[no-untyped-call]
+        data_pspec = P(None, BATCH_AXES, None)  # type: ignore[no-untyped-call]
         xs = multihost_utils.host_local_array_to_global_array(
             xs, inference.mesh, data_pspec
         )
@@ -796,7 +797,7 @@ class PerplexityEvaluation(Evaluation):
         )
 
         # Create global arrays
-        data_pspec = P(None, Axis.BATCH, None)  # type: ignore[no-untyped-call]
+        data_pspec = P(None, BATCH_AXES, None)  # type: ignore[no-untyped-call]
         xs = multihost_utils.host_local_array_to_global_array(
             xs, inference.mesh, data_pspec
         )
@@ -1135,8 +1136,8 @@ class PerplexityComparisonEvaluation(Evaluation):
         prefix_lens_local = prefix_lens_local.reshape(-1, batch_size)
 
         # Create global arrays
-        data_pspec = P(None, Axis.BATCH, None)  # type: ignore[no-untyped-call]
-        prefix_lens_pspec = P(None, Axis.BATCH)  # type: ignore[no-untyped-call]
+        data_pspec = P(None, BATCH_AXES, None)  # type: ignore[no-untyped-call]
+        prefix_lens_pspec = P(None, BATCH_AXES)  # type: ignore[no-untyped-call]
 
         xs = multihost_utils.host_local_array_to_global_array(
             xs, inference.mesh, data_pspec

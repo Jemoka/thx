@@ -53,10 +53,10 @@ class Qwen(Module):
                 (Axes.N_ATTN.value, Axis.SHARD),
             ],
             zero=[
-                (Axes.VOCAB.value, Axis.BATCH),
-                (Axes.N_EMBD_FF.value, Axis.BATCH),
-                (Axes.N_EMBD_OUT.value, Axis.BATCH),
-                (Axes.N_ATTN.value, Axis.BATCH),
+                (Axes.VOCAB.value, Axis.DATA),
+                (Axes.N_EMBD_FF.value, Axis.DATA),
+                (Axes.N_EMBD_OUT.value, Axis.DATA),
+                (Axes.N_ATTN.value, Axis.DATA),
             ],
         )
 

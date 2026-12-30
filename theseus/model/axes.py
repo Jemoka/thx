@@ -8,7 +8,7 @@ from math import prod
 import jax
 from flax.linen.spmd import logical_to_mesh_axes
 
-from theseus.base.axis import Axis, Rule, ShardingPlan
+from theseus.base.axis import BATCH_AXES, Axis, Rule, ShardingPlan
 
 
 class Axes(Enum):
@@ -23,6 +23,25 @@ class Axes(Enum):
     N_EXPERT = "n_expert"
 
 
+def get_mesh_axes_for(logical_axis: str | None) -> tuple[str, ...]:
+    """Find the mesh axes that still split a logical dimension.
+
+    Args:
+        logical_axis: Flax axis name, or None for replicated values.
+
+    Returns:
+        Physical axes in rule order, excluding axes owned by an outer shard_map.
+    """
+    mesh = jax.sharding.get_abstract_mesh()
+    if mesh.empty or not logical_axis:
+        return ()
+    spec = logical_to_mesh_axes((logical_axis,))
+    names = spec[0] if spec and spec[0] else ()
+    if isinstance(names, str):
+        names = (names,)
+    return tuple(name for name in names if name not in mesh.manual_axes)
+
+
 def get_local_size_for(axis: Axes, size: int) -> int:
     """Return the size of a logical axis on each device.
 
@@ -35,13 +54,7 @@ def get_local_size_for(axis: Axes, size: int) -> int:
         `size` if no split applies or the split would be uneven.
     """
     mesh = jax.sharding.get_abstract_mesh()
-    if mesh.empty:
-        return size
-    spec = logical_to_mesh_axes((axis.value,))
-    if not spec or not spec[0]:
-        return size
-    names = (spec[0],) if isinstance(spec[0], str) else spec[0]
-    devices = prod(mesh.shape[name] for name in names if name not in mesh.manual_axes)
+    devices = prod(mesh.shape[name] for name in get_mesh_axes_for(axis.value))
     return size // devices if size % devices == 0 else size
 
 
@@ -52,10 +65,14 @@ def model_axis_rules(plan: ShardingPlan) -> tuple[Rule, ...]:
         plan: The model's sharding settings.
 
     Returns:
-        Tensor-parallel rules plus a batch rule. By default, replicas
-        split the batch. An explicit rule wins, including None for
-        replication. Weights and optimizer state use separate rules.
+        Parameter rules followed by the batch rules. Before dispatch,
+        DATA and EXPERT split the batch. When EXPERT already splits the
+        experts, only DATA splits the batch. An explicit batch rule wins.
     """
-    if Axes.BATCH.value in dict(plan.tp):
-        return plan._tp
-    return (*plan._tp, (Axes.BATCH.value, Axis.BATCH))
+    if Axes.BATCH.value in dict(plan.parameter_rules):
+        return plan.parameter_rules
+    return (
+        *plan.parameter_rules,
+        (Axes.BATCH.value, BATCH_AXES),
+        (Axes.BATCH.value, Axis.DATA),
+    )

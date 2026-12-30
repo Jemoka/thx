@@ -54,3 +54,18 @@ def test_model_lowering(cls, mode):
     assert lower(project, True) == expected
     if mode != "predict":
         assert lower(project, False) != expected
+
+
+def test_unembed_declines_cross_token_transform():
+    """A mean over all tokens cannot be replayed independently per loss chunk."""
+    from theseus.model.flextape.flextapes.unembed import ChunkedUnembed
+    from theseus.model.flextape.visitor import Visitor
+    from theseus.model.loss import cross_entropy
+
+    def project(x, w, targets):
+        scores = x @ w.T
+        scores = scores - scores.mean(axis=0)
+        return scores, cross_entropy(scores, targets)
+
+    program = jax.make_jaxpr(project)(jnp.ones((8, 2)), jnp.ones((5, 2)), jnp.arange(8) % 5)
+    assert Visitor(ChunkedUnembed).visit(program) is program

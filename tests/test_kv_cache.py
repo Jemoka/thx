@@ -92,6 +92,10 @@ def _build_config_ctx(model_cls, overrides: dict):
             k = "pos_embed.type"
         elif k in ("rope_theta", "partial_rotary_factor"):
             k = f"pos_embed.{k}"
+        elif k == "num_experts":
+            k = "moe.n_experts"
+        elif k == "num_experts_per_tok":
+            k = "moe.n_experts_per_token"
         OmegaConf.update(cfg, f"architecture.{k}", v)
     OmegaConf.set_struct(cfg, True)
     return configuration(cfg)

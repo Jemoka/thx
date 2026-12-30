@@ -316,10 +316,28 @@ class QuickJob:
         fsdp: bool = False,
         zero: bool = True,
         activation_checkpointing: bool = False,
+        ep: int = 1,
     ) -> "QuickJob":
-        """Configure parallelism before creating the job."""
+        """Configure parallelism before creating the job.
+
+        Args:
+            tp: Devices that split each tensor within a replica.
+            fsdp: Shard stored parameters across replicas. Requires `zero=True`.
+            zero: Shard optimizer state across replicas.
+            activation_checkpointing: Recompute activations during backpropagation.
+            ep: Replicas that share a set of experts. Use 1 to keep all
+                experts on each replica.
+
+        Returns:
+            This session with the requested sharding settings.
+
+        Raises:
+            RuntimeError: If the job already exists and the settings change.
+            ValueError: If the sharding settings are invalid.
+        """
         policy = ShardingPolicy(
             tp=tp,
+            ep=ep,
             fsdp=fsdp,
             zero=zero,
             activation_checkpointing=activation_checkpointing,

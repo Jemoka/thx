@@ -148,3 +148,94 @@ def test_nested_rewrites_restore_outer_slot():
 
     program, _ = trace(lambda x: jnp.tanh(jnp.sin(x)).sum(), jnp.ones(4), tapes=[Outer])
     assert "optimization_barrier" in str(program)
+
+
+@pytest.mark.parametrize("inside_scan", [False, True])
+def test_closure_inside_expert(inside_scan):
+    """Replay a third projection with its own weights and let a later rule see it."""
+    x = jnp.arange(12, dtype=jnp.float32).reshape(6, 2) / 12
+    up = jnp.arange(18, dtype=jnp.float32).reshape(3, 2, 3) / 18
+    middle = jnp.arange(27, dtype=jnp.float32).reshape(3, 3, 3) / 27
+    down = up.mT
+    counts = jnp.array([2, 0, 4])
+
+    class Boundary(FlexTape):
+        NICE = -1
+
+        @classmethod
+        def match_inputs(cls, producers):
+            yield tuple(map(jax.typeof, (x, up, down, counts)))
+
+        @staticmethod
+        def match(x, up, down, counts):
+            h = jax.lax.ragged_dot(x, up, counts)
+            h = slot[0](h, unsafe_allow_arbitrary_closures_im_preserving_logical_shape_i_swear=True)
+            return jax.lax.ragged_dot(h, down, counts)
+
+        @staticmethod
+        def run(x, up, down, counts):
+            h = jax.lax.optimization_barrier(jax.lax.ragged_dot(x, up, counts))
+            return jax.lax.ragged_dot(slots[0](h), down, counts)
+
+    class Middle(FlexTape):
+        @classmethod
+        def match_inputs(cls, producers):
+            yield jax.typeof(x).update(shape=(6, 3)), jax.typeof(middle), jax.typeof(counts)
+
+        match = staticmethod(jax.lax.ragged_dot)
+
+        @staticmethod
+        def run(h, weight, counts):
+            return jax.lax.optimization_barrier(jax.lax.ragged_dot(h, weight, counts))
+
+    def expert(x, up, middle, down, counts):
+        h = jax.lax.ragged_dot(x, up, counts)
+        h = jax.lax.ragged_dot(jax.nn.gelu(h), middle * 2, counts)
+        return jax.lax.ragged_dot(h - h.mean(axis=0), down, counts)
+
+    def compute(rows, up, middle, down, counts):
+        if inside_scan:
+            return jax.lax.map(lambda row: expert(row, up, middle, down, counts), rows)
+        return expert(rows, up, middle, down, counts)
+
+    rows = jnp.stack((x, -x)) if inside_scan else x
+    args = rows, up, middle, down, counts
+    program, _ = trace(compute, *args, tapes=[Middle, Boundary], default=False)
+    body = program.eqns[0].params["jaxpr"] if inside_scan else program
+    assert sum(eq.primitive.name == "optimization_barrier" for eq in body.eqns) == 2
+    taped = slap(compute, tapes=[Middle, Boundary], default=False)
+
+    def evaluate(fn):
+        def loss(*args):
+            y = fn(*args)
+            return jnp.square(y).sum(), y
+
+        return jax.jit(jax.value_and_grad(loss, (0, 1, 2, 3), has_aux=True))
+
+    reference, actual = evaluate(compute), evaluate(taped)
+    for weights in (middle, -middle):
+        args = rows, up, weights, down, counts
+        expected, result = reference(*args), actual(*args)
+        assert jnp.any(result[1][2] != 0)
+        for a, b in zip(jax.tree.leaves(result), jax.tree.leaves(expected), strict=True):
+            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
+
+
+def test_closure_requires_original_shape():
+    """A reduction replayed on a smaller tile would compute a different mean."""
+    class WrongShape(FlexTape):
+        @staticmethod
+        def match(x):
+            y = slot[0](jnp.sin(x), unsafe_allow_arbitrary_closures_im_preserving_logical_shape_i_swear=True)
+            return y.sum()
+
+        @staticmethod
+        def run(x):
+            return slots[0](jnp.sin(x)[:2]).sum()
+
+    def center(x):
+        y = jnp.sin(x)
+        return (y - y.mean()).sum()
+
+    with pytest.raises(ValueError, match="shape"):
+        trace(center, jnp.arange(4.), tapes=[WrongShape], default=False)

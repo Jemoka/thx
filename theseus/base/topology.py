@@ -44,12 +44,20 @@ class Topology(BaseModel):
 
     @classmethod
     def new(cls, chip: Chip, shard: ShardingPolicy | None = None) -> "Topology":
-        """Create a Topology instance based on the current JAX device configuration.
+        """Group JAX devices for data, expert and tensor parallelism.
 
         Args:
-            chip: The chip type being used.
-            shard: Parallelism policy. The batch axis uses all remaining devices.
+            chip: The type of device in the mesh.
+            shard: Parallelism settings. By default each device gets its
+                own batch of examples and holds all experts.
 
+        Returns:
+            The device mesh and the number of data replicas per host and
+            across all hosts. Each replica belongs to one expert group.
+
+        Raises:
+            ValueError: If tensor groups do not divide the devices on each
+                host evenly or expert groups do not divide the replicas evenly.
         """
         devs = sorted(jax.devices(), key=lambda d: (d.process_index, d.id))
         local = jax.local_device_count()
@@ -58,15 +66,17 @@ class Topology(BaseModel):
         if local % shard.tp != 0:
             raise ValueError(f"tp={shard.tp} must divide local_device_count={local}")
 
-        devices = np.array(devs).reshape(-1, local)
-        devices = devices.reshape(-1, shard.tp)
-
-        mesh = Mesh(devices, (Axis.BATCH, Axis.SHARD))
-
         replicas = jax.device_count() // shard.tp
         local_replicas = local // shard.tp
+        if replicas % shard.ep:
+            raise ValueError(f"ep={shard.ep} must divide replicas={replicas}")
 
-        assert replicas == mesh.shape[Axis.BATCH]
+        mesh = Mesh(
+            np.array(devs).reshape(-1, shard.ep, shard.tp),
+            (Axis.DATA, Axis.EXPERT, Axis.SHARD),
+        )
+
+        assert replicas == mesh.shape[Axis.DATA] * shard.ep
         assert local_replicas * jax.process_count() == replicas
 
         return cls(

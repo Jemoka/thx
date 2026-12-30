@@ -649,7 +649,7 @@ def test_generation_reports_cache_overflow_once_after_decode(capacity):
 
         job = SimpleNamespace(
             mesh=jax.make_mesh(
-                (1, 1), (Axis.BATCH, Axis.SHARD), axis_types=(jax.sharding.AxisType.Auto,) * 2
+                (1, 1, 1), (Axis.DATA, Axis.EXPERT, Axis.SHARD), axis_types=(jax.sharding.AxisType.Auto,) * 3
             ),
             model=SimpleNamespace(sharding=ShardingPlan()),
             spec=SimpleNamespace(topology=SimpleNamespace(shard=ShardingPolicy())),

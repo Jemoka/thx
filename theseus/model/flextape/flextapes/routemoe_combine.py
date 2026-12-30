@@ -2,8 +2,6 @@
 
 from collections.abc import Iterable, Mapping
 from functools import partial
-from inspect import unwrap
-from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import jax
@@ -47,11 +45,9 @@ class GatherExpertGradients(FlexTape):
     keeps the original calculation available for forward-mode differentiation.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
         [MegaBlocks](https://arxiv.org/abs/2211.15841) describes grouping
         tokens by expert and restoring token order. The gradient lookup
-        here uses the fixed capacity of theseus experts.
+        here uses the fixed number of slots in the input graph.
     """
 
     _order: ClassVar[str] = "stable"
@@ -99,7 +95,7 @@ class GatherExpertGradients(FlexTape):
 
     @staticmethod
     def match(out: Array, w: Array, ids: Array) -> Array:
-        """Match the model's slot mask, routing weights and token scatter.
+        """Match a slot mask, routing weights and token scatter.
 
         Args:
             out: Expert outputs indexed by expert, slot and feature.
@@ -109,17 +105,11 @@ class GatherExpertGradients(FlexTape):
         Returns:
             One weighted output per token.
         """
-        from theseus.model.moe.base import MoE
-
-        cfg = SimpleNamespace(num_experts=out.shape[0])
-        n = w.shape[0]
-        _, valid, *meta = unwrap(MoE._pack_assignments)(
-            cfg, jnp.zeros((n, out.shape[-1]), out.dtype), w, ids, out.shape[1]
+        layout = Layout.from_choices(ids, out.shape[0], out.shape[1])
+        tokens = jnp.broadcast_to(
+            jnp.arange(len(w), dtype=jnp.int32)[:, None], ids.shape
         )
-        result: Array = unwrap(MoE._combine_expert_outputs)(
-            cfg, jnp.where(valid, out, 0), *meta, n
-        )
-        return result
+        return layout.combine(out, w, tokens.ravel()[layout.order])
 
     @classmethod
     def run(cls, out: Array, w: Array, ids: Array) -> Array:
@@ -137,10 +127,12 @@ class GatherExpertGradients(FlexTape):
         n, k = w.shape
         method = cls._method
         if method in ("recompute", "slot_dw"):
-            result: Array = cls._saved_combine(method, out, w, Layout._build(ids, e, c))
+            result: Array = cls._saved_combine(
+                method, out, w, Layout.from_choices(ids, e, c)
+            )
             return result
         if method in ("scatter_vjp", "read_vjp"):
-            m = Layout._build(ids, e, c)
+            m = Layout.from_choices(ids, e, c)
             if method == "scatter_vjp":
                 rows = cls._read(False, jnp.where(m.valid[..., None], out, 0), m)
                 scaled = rows * w.ravel()[m.order, None].astype(out.dtype)
@@ -151,7 +143,7 @@ class GatherExpertGradients(FlexTape):
                 )
             rows = cls._read(True, out, m)
         else:
-            address = Layout._assigned_rows(e, c, cls._order, ids)
+            address = Layout.assigned_rows(ids, e, c, cls._order)
             flat = out.reshape(-1, h)
             if method == "mask":
                 rows = jnp.where((address < flat.shape[0])[..., None], flat[address], 0)
@@ -169,7 +161,7 @@ class GatherExpertGradients(FlexTape):
     def _read(gather: bool, y: Array, m: Layout) -> Array:
         """Read each output in token order or in the original expert order."""
         if gather:
-            return m._read_outputs(y)
+            return m.read_outputs(y)
         return y[m.expert, m.slot]
 
     @staticmethod
@@ -188,7 +180,7 @@ class GatherExpertGradients(FlexTape):
     @partial(jax.custom_vjp, nondiff_argnums=(0,))
     def _saved_combine(mode: str, out: Array, w: Array, m: Layout) -> Array:
         """Gather and sum by token while preserving the expert activation dtype."""
-        return (m._read_outputs(out) * w.astype(out.dtype)[..., None]).sum(1)
+        return (m.read_outputs(out) * w.astype(out.dtype)[..., None]).sum(1)
 
     @staticmethod
     def _forward(
@@ -213,7 +205,7 @@ class GatherExpertGradients(FlexTape):
                 mode="fill", fill_value=0, unique_indices=True
             )
         else:
-            dw = jax.lax.reduce_sum(m._read_outputs(out) * dy[:, None, :], axes=(2,))
+            dw = jax.lax.reduce_sum(m.read_outputs(out) * dy[:, None, :], axes=(2,))
         return dout, dw.astype(w.dtype), None
 
 
@@ -243,8 +235,8 @@ class SumExpertRows(GatherExpertGradients):
     change rounding.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
         [MetaShuffling](https://pytorch.org/blog/metashuffling-accelerating-llama-4-moe-inference/)
         describes restoring token order while combining expert contributions.
     """
@@ -269,8 +261,8 @@ class SumScannedRows(SumExpertRows):
     sort costs one count per choice per expert.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
     """
 
     _order = "scan"
@@ -296,8 +288,8 @@ class SumBlockedRows(SumExpertRows):
     counts and comparing choices within each block.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
     """
 
     _order = "tile"
@@ -324,8 +316,8 @@ class SumPackedRows(SumExpertRows):
     32-bit range, the rule sorts pairs and preserves ties.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
     """
 
     _order = "word"
@@ -352,8 +344,8 @@ class MaskExpertRows(SumExpertRows):
     nonfinite weight can produce NaN.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
     """
 
     _method = "mask"
@@ -377,8 +369,8 @@ class ContractExpertRows(SumExpertRows):
     at a different precision, changing rounding.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
     """
 
     _method = "dot"
@@ -409,8 +401,8 @@ class GatherBothWays(SumExpertRows):
     the custom backward pass requires reverse-mode differentiation.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
         [MegaBlocks](https://arxiv.org/abs/2211.15841) describes the
         permutation between token order and expert order.
     """
@@ -439,8 +431,8 @@ class RegatherExpertRows(SumExpertRows):
     gradient. The rule requires reverse-mode differentiation.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
         [MoEBlaze](https://arxiv.org/abs/2601.05296) motivates saving
         fewer intermediate activations during expert dispatch.
     """
@@ -471,8 +463,8 @@ class ExpertWeightGradients(SumExpertRows):
     zero gradient. The rule requires reverse-mode differentiation.
 
     References:
-        ``theseus.model.moe.base.MoE._combine_expert_outputs`` weights
-        the accepted outputs and scatters them into tokens.
+        ``GatherExpertGradients.match`` weights the accepted outputs
+        and scatters them into tokens.
         [MoEBlaze](https://arxiv.org/abs/2601.05296) motivates reducing
         intermediate storage. Computing the dot by slot is the local rewrite.
     """

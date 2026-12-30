@@ -62,7 +62,15 @@ class Qwen3_5(Module):
 
     @property
     def sharding(self) -> ShardingPlan:
+        """Split the experts independently of their hidden features.
+
+        Returns:
+            A plan for data, expert and tensor parallelism. On a mesh with
+            one device along the expert axis, every tensor group runs all
+            the experts.
+        """
         return ShardingPlan(
+            ep=[(Axes.N_EXPERT.value, Axis.EXPERT)],
             tp=[
                 (Axes.VOCAB.value, None),
                 (Axes.BLOCK_SIZE.value, None),
@@ -70,8 +78,7 @@ class Qwen3_5(Module):
                 (Axes.N_EMBD_FF.value, Axis.SHARD),
                 (Axes.N_EMBD_OUT.value, Axis.SHARD),
                 (Axes.N_ATTN.value, Axis.SHARD),
-                (Axes.N_EXPERT.value, Axis.SHARD),
-            ]
+            ],
         )
 
     @classmethod

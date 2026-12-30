@@ -53,7 +53,7 @@ def _shard_from_np(
     PyTree using ``model.sharding`` rules and ``mesh``."""
     pspec = flax_nn.get_partition_spec(abstract)
     var_sharding = flax_nn.logical_to_mesh_sharding(
-        pspec, mesh, rules=model.sharding._tp
+        pspec, mesh, rules=model.sharding.parameter_rules
     )
 
     def unwrap(x: object) -> object:
@@ -132,12 +132,10 @@ def main() -> None:
     partial_rotary_factor = rope_params.get("partial_rotary_factor", 1.0)
 
     devices = jax.devices()
-    if len(devices) > 1:
-        mesh = Mesh(
-            np.array(devices).reshape(1, len(devices)), (Axis.BATCH, Axis.SHARD)
-        )
-    else:
-        mesh = Mesh(np.array(devices).reshape(1, 1), (Axis.BATCH, Axis.SHARD))
+    mesh = Mesh(
+        np.array(devices).reshape(1, 1, len(devices)),
+        (Axis.DATA, Axis.EXPERT, Axis.SHARD),
+    )
     print(f"JAX devices: {devices}, mesh shape: {mesh.shape}")
 
     with patch() as th_cfg:
@@ -166,8 +164,10 @@ def main() -> None:
                 "linear_key_head_dim": int(cfg.linear_key_head_dim),
                 "linear_value_head_dim": int(cfg.linear_value_head_dim),
                 "linear_conv_kernel_dim": int(cfg.linear_conv_kernel_dim),
-                "num_experts": int(cfg.num_experts),
-                "num_experts_per_tok": int(cfg.num_experts_per_tok),
+                "moe": {
+                    "n_experts": int(cfg.num_experts),
+                    "n_experts_per_token": int(cfg.num_experts_per_tok),
+                },
                 "moe_intermediate_size": int(cfg.moe_intermediate_size),
                 "shared_expert_intermediate_size": int(
                     cfg.shared_expert_intermediate_size

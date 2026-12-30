@@ -35,8 +35,6 @@ class GatherTokens(FlexTape):
     keep their arrival order. The rule assumes valid expert numbers.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
         [ScatterMoE](https://arxiv.org/abs/2403.08245) motivates avoiding
         extra copies during token dispatch. This rule keeps padded slots.
     """
@@ -85,7 +83,7 @@ class GatherTokens(FlexTape):
 
     @staticmethod
     def match(x: Array, ids: Array, buffer: Array) -> Array:
-        """Match the scatter into the model's expert input buffer.
+        """Match a scatter into a fixed number of slots per expert.
 
         Args:
             x: One row per token.
@@ -95,18 +93,8 @@ class GatherTokens(FlexTape):
         Returns:
             The buffer with the accepted token rows added.
         """
-        e, c, _ = buffer.shape
-        flat = ids.reshape(-1).astype(jnp.int32)
-        token = jnp.broadcast_to(
-            jnp.arange(x.shape[0], dtype=jnp.int32)[:, None], ids.shape
-        ).reshape(-1)
-        order = jnp.argsort(flat, stable=True)
-        expert = flat[order]
-        counts = jnp.bincount(expert, length=e)
-        offsets = jnp.cumsum(counts, dtype=jnp.int32) - counts
-        rank = jnp.arange(flat.size, dtype=jnp.int32) - offsets[expert]
-        rows = jnp.where((rank < c)[:, None], x[token[order]], 0)
-        return buffer.at[expert, jnp.minimum(rank, c - 1)].add(rows)
+        packed, _, _ = Layout.pack(x, ids, buffer)
+        return packed
 
     @classmethod
     def run(cls, x: Array, ids: Array, buffer: Array) -> Array:
@@ -124,10 +112,10 @@ class GatherTokens(FlexTape):
         k = ids.shape[1]
         if cls._method in ("read_vjp", "scatter_vjp"):
             packed: Array = cls._pack(
-                cls._method == "read_vjp", x, Layout._build(ids, e, c)
+                cls._method == "read_vjp", x, Layout.from_choices(ids, e, c)
             )
         elif cls._method == "drop":
-            address = Layout._assigned_rows(e, c, cls._order, ids)
+            address = Layout.assigned_rows(ids, e, c, cls._order)
             payload = jnp.broadcast_to(x[:, None, :], (*ids.shape, h))
             packed = (
                 jnp.zeros((e * c, h), x.dtype)
@@ -136,7 +124,7 @@ class GatherTokens(FlexTape):
                 .reshape(buffer.shape)
             )
         else:
-            assignment, valid = Layout._slot_order(e, c, cls._order, ids)
+            assignment, valid = Layout.slot_order(ids, e, c, cls._order)
             if cls._method == "fill":
                 packed = x.at[jnp.where(valid, assignment // k, x.shape[0])].get(
                     mode="fill", fill_value=0
@@ -167,7 +155,7 @@ class GatherTokens(FlexTape):
     @staticmethod
     def _pack_bwd(gather: bool, m: Layout, grad: Array) -> tuple[Array, None]:
         """Sum the gradient rows that correspond to a token."""
-        return m._read_outputs(grad).sum(1), None
+        return m.read_outputs(grad).sum(1), None
 
 
 GatherTokens._pack.defvjp(GatherTokens._pack_fwd, GatherTokens._pack_bwd)
@@ -193,8 +181,8 @@ class GatherTokenGradients(GatherTokens):
     change rounding. This rule requires reverse-mode differentiation.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _method = "read_vjp"
@@ -219,8 +207,8 @@ class ScatterThenGather(GatherTokens):
     change rounding. The rule requires reverse-mode differentiation.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _method = "scatter_vjp"
@@ -246,8 +234,8 @@ class SortPackedChoices(GatherTokens):
     sorting pairs in arrival order within each expert.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _order = "word"
@@ -270,8 +258,8 @@ class CountBeforeSort(GatherTokens):
     together. The rule uses both results to read the tokens for each expert.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _order = "parallel"
@@ -296,8 +284,8 @@ class FillUnusedSlots(GatherTokens):
     all its features.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
         [jax.Array.at](https://docs.jax.dev/en/latest/_autosummary/jax.Array.at.html)
         documents fill mode for out-of-bounds reads.
     """
@@ -324,8 +312,8 @@ class WriteUniqueSlots(GatherTokens):
     addresses coincide, JAX can write the rows without adding them together.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
         [jax.Array.at](https://docs.jax.dev/en/latest/_autosummary/jax.Array.at.html)
         documents dropping out-of-bounds writes and the unique-index promise.
     """
@@ -355,8 +343,8 @@ class WriteBlockedSlots(WriteUniqueSlots):
     but avoid sorting the batch.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _order = "tile"
@@ -382,8 +370,8 @@ class WriteScannedSlots(WriteUniqueSlots):
     every combination of choice and expert.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _order = "scan"
@@ -410,8 +398,8 @@ class ReadBlockedSlots(GatherTokens):
     integer indices to avoid sorting all choices together.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
     """
 
     _order = "tile"
@@ -437,8 +425,8 @@ class ReadFirstArrivals(GatherTokens):
     capacity exceeds the number of choices, the rule uses the original sort.
 
     References:
-        ``theseus.model.moe.base.MoE._pack_assignments`` assigns
-        slots and scatters accepted token rows.
+        ``GatherTokens.match`` assigns slots in arrival order and scatters
+        the accepted token rows.
         [jax.lax.top_k](https://docs.jax.dev/en/latest/_autosummary/jax.lax.top_k.html)
         documents the lower-index tie break used to preserve arrival order.
     """

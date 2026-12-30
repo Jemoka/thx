@@ -1,24 +1,23 @@
-"""Smoke test for Qwen3_5MoE under TP and DP sharding.
+"""Check that splitting the batch, experts or hidden features keeps Qwen logits.
 
-Uses a tiny synthetic config so it runs on CPU host devices. Builds two
-sharded variants (TP: 1×4, DP: 4×1), runs the same forward on each, and
-verifies the logits match the single-device baseline. Roundtrips the
-TP-sharded params back to a fresh single-device init.
+Each row of the distributed batch repeats the same prompt. Every row should
+match the result on one device. On four devices we divide the experts between
+two pairs of devices. Each pair splits its experts' hidden features.
 
-Run:
-    JAX_PLATFORMS=cpu XLA_FLAGS='--xla_force_host_platform_device_count=4' \
-        uv run python scripts/qwen_3.5_moe_sharded_smoke.py
+    JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=4 \
+        uv run python scripts/smoke/qwen_3.5_moe_sharded_smoke.py
 """
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import flax.linen as flax_nn
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from omegaconf import OmegaConf
 
-from theseus.base.axis import Axis
+from theseus.base.axis import BATCH_AXES, Axis
 from theseus.config import patch, configure
+from theseus.model.axes import model_axis_rules
 from theseus.model.models.contrib.qwen_3_5_moe import Qwen3_5MoE
 
 
@@ -43,8 +42,7 @@ _ARCH = dict(
     linear_key_head_dim=16,
     linear_value_head_dim=16,
     linear_conv_kernel_dim=4,
-    num_experts=8,
-    num_experts_per_tok=2,
+    moe=dict(n_experts=8, n_experts_per_token=2),
     moe_intermediate_size=32,
     shared_expert_intermediate_size=32,
     dtype={"param": "float32", "activation": "float32"},
@@ -52,14 +50,26 @@ _ARCH = dict(
 
 
 def init_sharded(model: Qwen3_5MoE, mesh: Mesh) -> object:
+    """Initialize Qwen with the same seed on each mesh.
+
+    Args:
+        model: Configured Qwen 3.5 MoE.
+        mesh: Devices split across data, expert and tensor axes.
+
+    Returns:
+        Variables placed according to the model's parameter rules.
+    """
     dummy = jnp.zeros((1, 1), dtype=jnp.int32)
     shapes = jax.eval_shape(model.init, jax.random.PRNGKey(0), dummy)
     pspec = flax_nn.get_partition_spec(shapes)
-    sharding = flax_nn.logical_to_mesh_sharding(pspec, mesh, rules=model.sharding._tp)
+    sharding = flax_nn.logical_to_mesh_sharding(
+        pspec, mesh, rules=model.sharding.parameter_rules
+    )
     return jax.jit(model.init, out_shardings=sharding)(jax.random.PRNGKey(0), dummy)
 
 
 def main() -> None:
+    """Compare logits for a single prompt on each mesh."""
     devices = jax.devices()
     n = len(devices)
     print(f"jax devices: {n}")
@@ -72,35 +82,33 @@ def main() -> None:
         th_cfg.architecture = OmegaConf.create(_ARCH)
         model = configure(Qwen3_5MoE)
 
-        mesh_single = Mesh(
-            np.array([devices[0]]).reshape(1, 1), (Axis.BATCH, Axis.SHARD)
-        )
+        axes = (Axis.DATA, Axis.EXPERT, Axis.SHARD)
+        mesh_single = Mesh(np.array([devices[0]]).reshape(1, 1, 1), axes)
         vars_single = init_sharded(model, mesh_single)
         out_single, _ = model.apply(vars_single, jnp.array(base_idx))
         out_single = np.array(out_single)
         print(f"single: out shape {out_single.shape}")
 
-        mesh_tp = Mesh(np.array(devices).reshape(1, n), (Axis.BATCH, Axis.SHARD))
-        vars_tp = init_sharded(model, mesh_tp)
-        out_tp, _ = model.apply(vars_tp, jnp.array(base_idx))
-        out_tp = np.array(out_tp)
-        diff_tp = float(np.max(np.abs(out_single - out_tp)))
-        print(f"TP (1×{n}): max diff vs single {diff_tp:.5e}")
-        assert diff_tp < 1e-3, f"TP diverged: {diff_tp}"
+        layouts = [(1, 1, n), (n, 1, 1)]
+        if n % 2 == 0:
+            layouts.append((1, 2, n // 2))
 
-        mesh_dp = Mesh(np.array(devices).reshape(n, 1), (Axis.BATCH, Axis.SHARD))
-        vars_dp = init_sharded(model, mesh_dp)
-        batched = np.repeat(base_idx, n, axis=0)
-        out_dp, _ = model.apply(vars_dp, jnp.array(batched))
-        out_dp = np.array(out_dp)
-        across = float(np.max(np.abs(out_dp - out_dp[0:1])))
-        print(f"DP ({n}×1): batch consistency {across:.5e}")
-        assert across < 1e-3, f"DP batch inconsistent: {across}"
-        diff_dp = float(np.max(np.abs(out_single - out_dp[0])))
-        print(f"DP row0 vs single: max diff {diff_dp:.5e}")
-        assert diff_dp < 1e-3, f"DP diverged from single: {diff_dp}"
+        for data, expert, tensor in layouts:
+            mesh = Mesh(np.array(devices).reshape(data, expert, tensor), axes)
+            variables = init_sharded(model, mesh)
+            batch = np.repeat(base_idx, data * expert, axis=0)
+            placement = NamedSharding(mesh, PartitionSpec(BATCH_AXES))
+            prompts = jax.device_put(batch, placement)
+            with (
+                jax.set_mesh(mesh),
+                flax_nn.logical_axis_rules(model_axis_rules(model.sharding)),
+            ):
+                logits, _ = jax.jit(model.apply)(variables, prompts)
+            difference = float(np.max(np.abs(np.array(logits) - out_single)))
+            print(f"{mesh.shape} max difference from one device {difference:.5e}")
+            assert difference < 1e-3, f"Logits diverged on {mesh.shape}"
 
-    print("\nPASS: MoE sharded TP + DP match single-device baseline")
+    print("\nPASS: Sharded logits match the single-device baseline")
 
 
 if __name__ == "__main__":

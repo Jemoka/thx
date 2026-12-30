@@ -40,7 +40,7 @@ def _shard_from_np(
 ) -> object:
     pspec = flax_nn.get_partition_spec(abstract)
     var_sharding = flax_nn.logical_to_mesh_sharding(
-        pspec, mesh, rules=model.sharding._tp
+        pspec, mesh, rules=model.sharding.parameter_rules
     )
 
     def unwrap(x: object) -> object:
@@ -115,7 +115,7 @@ def main() -> None:
         print(f"\n--- {name} (mesh {mesh_shape}, batch {batch_size}) ---")
         mesh = Mesh(
             np.array(devices[:n_used]).reshape(*mesh_shape),
-            (Axis.BATCH, Axis.SHARD),
+            (Axis.DATA, Axis.SHARD),
         )
 
         with patch() as th_cfg:

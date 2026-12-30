@@ -173,6 +173,37 @@ def test_qwen35_selects_blocks_in_checkpoint_order(model_cls):
         assert all(type(block) is type(full) for block in default.blocks)
 
 
+def test_qwen35_moe_checkpoint_shards_experts_and_hidden_features_separately():
+    import flax.linen as nn
+
+    from theseus.base.axis import Axis
+
+    cfg = build(Qwen3_5MoE)
+    cfg.architecture.merge_with(dict(
+        n_layers=1, n_embd=16, vocab_size=16, n_head=2, n_kv_head=1, head_dim=8,
+        moe=dict(n_experts=6, n_experts_per_token=3),
+        moe_intermediate_size=12, shared_expert_intermediate_size=20,
+    ))
+    with configuration(cfg):
+        model = configure(Qwen3_5MoE)
+        variables = jax.eval_shape(model.init, jax.random.key(0), jnp.array([[1]]))
+        layer = model.bind(variables).blocks[0].mlp
+        assert model.num_experts == layer.num_experts == 6
+        assert model.num_experts_per_tok == layer.experts_per_token == 3
+
+    mlp = variables["params"]["blocks_0"]["mlp"]
+    assert mlp["router"]["kernel"].value.shape == (16, 6)
+    assert mlp["experts"]["gate"]["kernel"].value.shape == (6, 16, 12)
+    assert mlp["shared_expert"]["gate"]["kernel"].value.shape == (16, 20)
+    assert mlp["shared_expert_gate"]["kernel"].value.shape == (16, 1)
+
+    layout = nn.logical_to_mesh(
+        nn.get_partition_spec(mlp), model.sharding.parameter_rules
+    )
+    assert tuple(layout["experts"]["gate"]["kernel"]) == (Axis.EXPERT, None, Axis.SHARD)
+    assert tuple(layout["shared_expert"]["gate"]["kernel"]) == (None, Axis.SHARD)
+
+
 @pytest.mark.parametrize("model_cls", [Qwen3_5, Qwen3_5MoE])
 @pytest.mark.parametrize(
     "layer_types, error",

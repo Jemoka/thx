@@ -112,6 +112,17 @@ def test_rule_order_and_literals():
         assert _ops(lambda x: (x * 2, x * 3, x * 2)) == ["add", "mul", "add"]
 
 
+def test_nested_integer_literals_match_by_value():
+    """Recognize the same divisor across separate traces of a jitted function."""
+    def trace_division(divisor):
+        divide = jax.jit(lambda x: x // divisor)
+        return jax.make_jaxpr(divide)(jnp.int32(9)).eqns[0]
+
+    pattern = trace_division(2)
+    assert FlexTape.equivalent(pattern, trace_division(2))
+    assert not FlexTape.equivalent(pattern, trace_division(3))
+
+
 def test_custom_gradient():
     """Use the replacement's custom gradient only when the function is staged."""
     replacement = jax.custom_vjp(lambda x: x * x)
@@ -355,3 +366,60 @@ def test_replacement_output_contract():
         Invalid.run = staticmethod(run)
         with pytest.raises(TypeError, match="changed the output"):
             trace(Invalid.match, X, tapes=[Invalid])
+
+
+def test_shared_intermediate_is_not_a_conflict():
+    """Both branches can match the same square. Keep it for any other reader."""
+    class ScaleSquare(FlexTape):
+        match = staticmethod(lambda x, scale: jnp.square(x) * scale)
+        run = staticmethod(lambda x, scale: (x * x) * scale)
+
+    for keep_square in (False, True):
+        def branches(x):
+            squared = jnp.square(x)
+            results = squared * x, squared * (x + 1)
+            return (*results, squared) if keep_square else results
+
+        graph, _ = trace(branches, X, tapes=[ScaleSquare], default=False)
+        ops = [eq.primitive.name for eq in graph.eqns]
+        assert ops.count("square") == int(keep_square)
+        assert ops.count("mul") == 4
+        optimized = slap(branches, tapes=[ScaleSquare], default=False)
+        actual = jax.jit(jax.value_and_grad(lambda x: sum(optimized(x)).sum()))(X)
+        expected = jax.value_and_grad(lambda x: sum(branches(x)).sum())(X)
+        for value, reference in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(value, reference)
+
+
+def test_match_cannot_consume_a_replaced_operation():
+    """A second double negation can follow the first, but cannot overlap it."""
+    class DoubleNegation(FlexTape):
+        match = staticmethod(lambda x: -(-x))
+        run = staticmethod(jax.lax.optimization_barrier)
+
+    def chain(x):
+        twice = -(-x)
+        third = -twice
+        return twice, third, -third
+
+    graph, _ = trace(chain, X, tapes=[DoubleNegation], default=False)
+    assert [eq.primitive.name for eq in graph.eqns] == [
+        "optimization_barrier", "neg", "optimization_barrier"
+    ]
+
+
+def test_later_match_cannot_replace_an_earlier_intermediate():
+    """A second pair cannot replace a square inside the first pair's sine."""
+    class Pair(FlexTape):
+        match = staticmethod(lambda x, y: (jnp.square(x), jnp.sin(jnp.square(y)) + x))
+        run = staticmethod(lambda x, y: (x * x, jnp.sin(y * y) + x))
+
+    def pairs(x, y, z):
+        a = jnp.square(x)
+        b = jnp.square(y)
+        return a, b, jnp.sin(b) + x, jnp.sin(jnp.square(z)) + y
+
+    graph, _ = trace(pairs, X, X, X, tapes=[Pair], default=False)
+    ops = [eq.primitive.name for eq in graph.eqns]
+    assert ops.count("mul") == 2
+    assert ops.count("square") == 2

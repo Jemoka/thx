@@ -285,6 +285,7 @@ class GPT(Module):
     @property
     def sharding(self) -> ShardingPlan:
         return ShardingPlan(
+            ep=[(Axes.N_EXPERT.value, Axis.EXPERT)],
             tp=[
                 (Axes.VOCAB.value, None),
                 (Axes.BLOCK_SIZE.value, None),
@@ -294,10 +295,10 @@ class GPT(Module):
                 (Axes.N_ATTN.value, Axis.SHARD),
             ],
             zero=[
-                (Axes.VOCAB.value, Axis.BATCH),
-                (Axes.BLOCK_SIZE.value, Axis.BATCH),
-                (Axes.N_EMBD_FF.value, Axis.BATCH),
-                (Axes.N_EMBD_OUT.value, Axis.BATCH),
-                (Axes.N_ATTN.value, Axis.BATCH),
+                (Axes.VOCAB.value, Axis.DATA),
+                (Axes.BLOCK_SIZE.value, Axis.DATA),
+                (Axes.N_EMBD_FF.value, Axis.DATA),
+                (Axes.N_EMBD_OUT.value, Axis.DATA),
+                (Axes.N_ATTN.value, Axis.DATA),
             ],
         )

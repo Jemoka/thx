@@ -96,6 +96,40 @@ class StrictSquaredReLU(SquaredReLU):
 Try it with `@slap(tapes=[StrictSquaredReLU])`. JAX gives `jax.nn.relu`
 a custom derivative, so this rule leaves the entire squared ReLU alone.
 
+### Reuse a checked index
+
+In `match_inputs`, yield `index.aval` to accept any array with that shape
+and dtype. Yield `index` to require the exact variable you inspected.
+
+For example, suppose a token picked two experts. The router sorts all
+choices by expert. Positions 4 and 5 both belong to token 2, so dividing
+either position by 2 gives the same token index. A projection that writes
+directly to token 2 could overwrite one answer.
+
+[RestoredMatmul](flextapes/project_combine.py) checks that the positions
+come from a permutation and binds the original sort result. It writes to
+positions 4 and 5 separately, then weights and adds the two answers.
+Another index array with the same shape could contain repeats.
+
+[PermutedMatmul](flextapes/permute_project.py) can fuse the input gather
+independently. When both projections belong to the same ragged map,
+[LocalExperts](flextapes/local_experts.py) tries to run them on the owner
+with one dispatch and one return. Both independent rules remain available
+when the shared exchange cannot match.
+
+### Replay a token with its own parameters
+
+Suppose expert A receives two tokens and expert B receives one. The sender
+looks up the biases in the order `[a, a, b]`. The device running B sees
+its token at row zero. Reusing row zero of that expanded table would give
+it A's bias.
+
+An unrestricted slot can capture the expanded table. It expects the same
+row order on replay. The ragged map also records the function for one
+token, before that lookup. Replaying it with B's weights and counts makes
+the lookup produce `[b]`. Per-sender dropout keys follow the sender that
+supplied the token.
+
 ### Capture a function
 
 Use `slot[0](x)` in `match` when you want to reuse a calculation from
@@ -241,8 +275,12 @@ These can and will be very agent generated, I may even have a CI update them dai
 | FlexTape | What it does | On by default? |
 | --- | --- | --- |
 | [ChunkedUnembed](flextapes/unembed.py#L17-L18) | Computes vocabulary scores and cross-entropy in chunks to save memory. | Yes |
-| [GatherExpertGradients](flextapes/routemoe_combine.py#L22-L23) | Reads each expert's output gradient from its token. | Yes |
+| [GatherExpertGradients](flextapes/routemoe_combine.py#L20-L21) | Reads a fixed slot's gradient from the token that filled it. | Yes |
+| [GroupedMatmul](flextapes/ragged_dot.py#L20-L21) | Multiplies consecutive groups of BF16 rows by their own matrices on GPU and TPU. | Yes |
+| [LocalExperts](flextapes/local_experts.py) | Runs both indexed projections and the mapped token function on the expert owner with one dispatch and return. | Yes |
 | [MaskedGather](flextapes/fusion_gather.py#L16-L17) | Sends the gradient to the selected class by comparing class indices. | Yes |
+| [PermutedMatmul](flextapes/permute_project.py) | Reads the selected token rows during a grouped projection. | Yes |
+| [RestoredMatmul](flextapes/project_combine.py) | Writes a grouped projection directly to unique destination rows. | Yes |
 | [ProjectionSlices](flextapes/qwen_projection.py#L15-L16) | Joins gradients from three adjacent slices of a projection. | Yes |
 | [ReplayGELU](flextapes/gelu.py#L10-L11) | Saves only the input to `jax.nn.gelu(x)` and recomputes intermediate values during backpropagation. | Yes |
 | [ReplaySwiGLU](flextapes/gated_swiglu.py#L18-L19) | Recomputes the sigmoid and its derivative from the gate input. | Yes |
@@ -405,46 +443,56 @@ These can and will be very agent generated, I may even have a CI update them dai
 | FlexTape | What it does | On by default? |
 | --- | --- | --- |
 | [ActiveExperts](flextapes/gated_decode.py#L17-L18) | Read only the matrices chosen by the router. | No |
-| [BroadcastExperts](flextapes/gated_decode.py#L201-L202) | Show every expert the short batch, then gather only requested outputs. | No |
-| [CastSelected](flextapes/gated_decode.py#L265-L266) | Select expert weights before converting them to the activation dtype. | No |
-| [CountWinners](flextapes/routemoe_single.py#L62-L63) | Count first-pass winners before applying the balancing bias. | No |
+| [BroadcastExperts](flextapes/gated_decode.py#L189-L190) | Show every expert the short batch, then gather only requested outputs. | No |
+| [CastSelected](flextapes/gated_decode.py#L253-L254) | Select expert weights before converting them to the activation dtype. | No |
+| [CountWinners](flextapes/routemoe_single.py#L61-L62) | Count first-pass winners before applying the balancing bias. | No |
 | [DotScaleDown](flextapes/gated_shared.py#L125-L126) | Recompute the shared projection for a rowwise dot product. | No |
 | [LearnedScale](flextapes/gated_shared.py#L17-L18) | Keep one FP32 sigmoid per row to recover its value and slope. | No |
-| [NormalizeSelectedScores](flextapes/routemoe_router.py#L242-L243) | Preserve probability ranking but normalize only the winning logits. | No |
-| [ReplaySelectedScores](flextapes/routemoe_router.py#L107-L108) | Recompute softmax from the winning scores in backward. | No |
-| [ReuseTopFourScores](flextapes/routemoe_router.py#L84-L85) | Reuse the four scores already found by a top-four router. | No |
+| [NormalizeSelectedScores](flextapes/routemoe_router.py#L237-L238) | Preserve probability ranking but normalize only the winning logits. | No |
+| [ReplaySelectedScores](flextapes/routemoe_router.py#L104-L105) | Recompute softmax from the winning scores in backward. | No |
+| [ReuseTopFourScores](flextapes/routemoe_router.py#L82-L83) | Reuse the four scores already found by a top-four router. | No |
 | [ReuseTopScores](flextapes/routemoe_router.py#L15-L16) | Use top-k's values instead of gathering those values by index. | No |
 | [SelectOne](flextapes/routemoe_single.py#L14-L15) | Find one winning expert using argmax for finite router scores. | No |
-| [SingletonSoftmax](flextapes/routemoe_single.py#L115-L116) | Skip normalization for a single finite score. | No |
-| [SparseFourProbabilityGradients](flextapes/routemoe_router.py#L302-L303) | Apply the sparse probability gradient to a top-four router. | No |
-| [SparseProbabilityGradients](flextapes/routemoe_router.py#L270-L271) | Keep probability ranking and differentiate only selected weights. | No |
-| [SparseScoreGradients](flextapes/routemoe_router.py#L213-L214) | Write score gradients for the chosen experts only. | No |
+| [SingletonSoftmax](flextapes/routemoe_single.py#L114-L115) | Skip normalization for a single finite score. | No |
+| [SparseFourProbabilityGradients](flextapes/routemoe_router.py#L297-L298) | Apply the sparse probability gradient to a top-four router. | No |
+| [SparseProbabilityGradients](flextapes/routemoe_router.py#L265-L266) | Keep probability ranking and differentiate only selected weights. | No |
+| [SparseScoreGradients](flextapes/routemoe_router.py#L209-L210) | Write score gradients for the chosen experts only. | No |
 | [TiledScaleDown](flextapes/gated_shared.py#L234-L235) | Sum products in FP32 groups instead of using a batched dot. | No |
 
 ### Packing and combining expert outputs
 
+Dropless routing gives every choice a row, even if every token selects the
+same expert. [PermutedMatmul](flextapes/permute_project.py) reads those
+rows for the input projections. [RestoredMatmul](flextapes/project_combine.py)
+returns each answer to its token.
+
+The rules below apply to custom graphs that reserve a fixed number of slots
+per expert. [ActiveExperts](flextapes/gated_decode.py) and
+[LastRouted](flextapes/generation_routing.py) recognize the same fixed slots
+during decoding and prefill. They leave dropless routing alone.
+
 | FlexTape | What it does | On by default? |
 | --- | --- | --- |
-| [ContractExpertRows](flextapes/routemoe_combine.py#L362-L363) | Contract the routing weights and expert rows with a batched dot. | No |
-| [CountBeforeSort](flextapes/routemoe_pack.py#L256-L257) | Let the compiler count assignments while sorting them. | No |
-| [ExpertWeightGradients](flextapes/routemoe_combine.py#L451-L452) | Compute weight gradients in expert order before returning to tokens. | No |
-| [FillUnusedSlots](flextapes/routemoe_pack.py#L280-L281) | Use the gather's fill value to zero unoccupied slots. | No |
-| [GatherBothWays](flextapes/routemoe_combine.py#L387-L388) | Read by token in forward and by expert in reverse. | No |
-| [GatherTokenGradients](flextapes/routemoe_pack.py#L176-L177) | Gather rows in both directions and sum gradients per token. | No |
+| [ContractExpertRows](flextapes/routemoe_combine.py#L352-L353) | Contract the routing weights and expert rows with a batched dot. | No |
+| [CountBeforeSort](flextapes/routemoe_pack.py#L244-L245) | Let the compiler count assignments while sorting them. | No |
+| [ExpertWeightGradients](flextapes/routemoe_combine.py#L441-L442) | Compute weight gradients in expert order before returning to tokens. | No |
+| [FillUnusedSlots](flextapes/routemoe_pack.py#L268-L269) | Use the gather's fill value to zero unoccupied slots. | No |
+| [GatherBothWays](flextapes/routemoe_combine.py#L377-L378) | Read by token in forward and by expert in reverse. | No |
+| [GatherTokenGradients](flextapes/routemoe_pack.py#L164-L165) | Gather rows in both directions and sum gradients per token. | No |
 | [GatherTokens](flextapes/routemoe_pack.py#L17-L18) | Read tokens by expert slot instead of scattering them by token. | No |
-| [MaskExpertRows](flextapes/routemoe_combine.py#L334-L335) | Mask dropped rows explicitly after gathering. | No |
-| [ReadBlockedSlots](flextapes/routemoe_pack.py#L392-L393) | Invert the blockwise arrival counts to read rows by slot. | No |
-| [ReadFirstArrivals](flextapes/routemoe_pack.py#L420-L421) | Use stable top-k on each expert's mask to find its earliest tokens. | No |
-| [RegatherExpertRows](flextapes/routemoe_combine.py#L421-L422) | Read outputs again in backward instead of saving a copy. | No |
-| [ScatterThenGather](flextapes/routemoe_pack.py#L203-L204) | Keep the forward scatter and gather token gradients. | No |
-| [SortPackedChoices](flextapes/routemoe_pack.py#L229-L230) | Pack the expert and arrival numbers into one integer before sorting. | No |
-| [SumBlockedRows](flextapes/routemoe_combine.py#L279-L280) | Compute each assignment's rank in blocks of 32. | No |
-| [SumExpertRows](flextapes/routemoe_combine.py#L228-L229) | Read retained rows in token order and sum across choices. | No |
-| [SumPackedRows](flextapes/routemoe_combine.py#L306-L307) | Sort a single integer encoding expert and arrival number. | No |
-| [SumScannedRows](flextapes/routemoe_combine.py#L255-L256) | Count prior choices of each expert with a prefix sum. | No |
-| [WriteBlockedSlots](flextapes/routemoe_pack.py#L336-L337) | Count arrivals in blocks before writing each slot once. | No |
-| [WriteScannedSlots](flextapes/routemoe_pack.py#L365-L366) | Count arrivals with a prefix sum before writing each slot once. | No |
-| [WriteUniqueSlots](flextapes/routemoe_pack.py#L308-L309) | Write each retained slot once and drop overflow writes. | No |
+| [MaskExpertRows](flextapes/routemoe_combine.py#L324-L325) | Mask dropped rows explicitly after gathering. | No |
+| [ReadBlockedSlots](flextapes/routemoe_pack.py#L380-L381) | Invert the blockwise arrival counts to read rows by slot. | No |
+| [ReadFirstArrivals](flextapes/routemoe_pack.py#L408-L409) | Use stable top-k on each expert's mask to find its earliest tokens. | No |
+| [RegatherExpertRows](flextapes/routemoe_combine.py#L411-L412) | Read outputs again in backward instead of saving a copy. | No |
+| [ScatterThenGather](flextapes/routemoe_pack.py#L191-L192) | Keep the forward scatter and gather token gradients. | No |
+| [SortPackedChoices](flextapes/routemoe_pack.py#L217-L218) | Pack the expert and arrival numbers into one integer before sorting. | No |
+| [SumBlockedRows](flextapes/routemoe_combine.py#L269-L270) | Compute each assignment's rank in blocks of 32. | No |
+| [SumExpertRows](flextapes/routemoe_combine.py#L218-L219) | Read retained rows in token order and sum across choices. | No |
+| [SumPackedRows](flextapes/routemoe_combine.py#L296-L297) | Sort a single integer encoding expert and arrival number. | No |
+| [SumScannedRows](flextapes/routemoe_combine.py#L245-L246) | Count prior choices of each expert with a prefix sum. | No |
+| [WriteBlockedSlots](flextapes/routemoe_pack.py#L324-L325) | Count arrivals in blocks before writing each slot once. | No |
+| [WriteScannedSlots](flextapes/routemoe_pack.py#L353-L354) | Count arrivals with a prefix sum before writing each slot once. | No |
+| [WriteUniqueSlots](flextapes/routemoe_pack.py#L296-L297) | Write each retained slot once and drop overflow writes. | No |
 
 ### Vocabulary projection and chunking
 
@@ -572,13 +620,13 @@ These can and will be very agent generated, I may even have a CI update them dai
 | [FinalMixture](flextapes/generation_experts.py#L13-L14) | Select the last residual, routed update and shared update separately. | No |
 | [JoinRetained](flextapes/generation_mlp.py#L199-L200) | Join the gate and expansion columns before the final SwiGLU. | No |
 | [LastAddNorm](flextapes/generation_residual.py#L14-L15) | Select the last row in both branches before their final LayerNorm. | No |
-| [LastBank](flextapes/generation_routing.py#L211-L212) | Evaluate every expert on final rows to avoid gathering large matrices. | No |
-| [LastBankHistogram](flextapes/generation_routing.py#L284-L285) | Use per-prompt counts and evaluate every expert on the final rows. | No |
+| [LastBank](flextapes/generation_routing.py#L197-L198) | Evaluate every expert on final rows to avoid gathering large matrices. | No |
+| [LastBankHistogram](flextapes/generation_routing.py#L269-L270) | Use per-prompt counts and evaluate every expert on the final rows. | No |
 | [LastDense](flextapes/generation_residual.py#L96-L97) | Trim the projection that supplies both inputs to the final MLP. | No |
 | [LastErfMLP](flextapes/generation_residual.py#L143-L144) | Evaluate the parallel MLP with the original erf-based GELU formula. | No |
-| [LastExpertMatrices](flextapes/generation_routing.py#L351-L352) | Evaluate all experts on final rows while keeping the original scatter. | No |
-| [LastExpertSlots](flextapes/generation_routing.py#L311-L312) | Keep the full expert computation and select just the final outputs. | No |
-| [LastHistogram](flextapes/generation_routing.py#L249-L250) | Count requests per prompt before accumulating across prompts. | No |
+| [LastExpertMatrices](flextapes/generation_routing.py#L336-L337) | Evaluate all experts on final rows while keeping the original scatter. | No |
+| [LastExpertSlots](flextapes/generation_routing.py#L296-L297) | Keep the full expert computation and select just the final outputs. | No |
+| [LastHistogram](flextapes/generation_routing.py#L235-L236) | Count requests per prompt before accumulating across prompts. | No |
 | [LastInputRMS](flextapes/generation_cap.py#L119-L120) | Normalize just the final token before its squared ReLU layer. | No |
 | [LastLayerNorm](flextapes/generation_residual.py#L188-L189) | Normalize only the row feeding the parallel MLP. | No |
 | [LastMidpoint](flextapes/generation_cap.py#L44-L45) | Subtract the scaled intermediate activation at the requested position. | No |
@@ -586,7 +634,7 @@ These can and will be very agent generated, I may even have a CI update them dai
 | [LastPreparedGated](flextapes/generation_mlp.py#L71-L72) | Move the final slice before a SwiGLU update and weighted RMSNorm. | No |
 | [LastRMS](flextapes/generation_cap.py#L16-L17) | Normalize the final token without a learned scale. | No |
 | [LastResidual](flextapes/generation_residual.py#L49-L50) | Project and mask only the last row in the first residual branch. | No |
-| [LastRouted](flextapes/generation_routing.py#L18-L19) | Apply just the experts selected by the last token of each prompt. | No |
+| [LastRouted](flextapes/generation_routing.py#L16-L17) | Apply just the experts selected by the last token of each prompt. | No |
 | [LastShared](flextapes/generation_experts.py#L50-L51) | Apply the shared expert and its sigmoid gate to the final row only. | No |
 | [LastSquaredMLP](flextapes/generation_cap.py#L81-L82) | Run the final squared-ReLU MLP on one token per sequence. | No |
 | [PairHead](flextapes/generation_pair.py#L13-L14) | Score two tokens with one reduction over the vocabulary weights. | No |

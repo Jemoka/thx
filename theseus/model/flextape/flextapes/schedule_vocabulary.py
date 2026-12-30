@@ -138,11 +138,20 @@ class DelayProducts(FlexTape):
         return bwd(None, None, (x, w, dx, dw), seeds)
 
     @classmethod
-    def _equal(cls, a: Any, b: Any) -> bool:
-        """Compare typed integer literals in the loss scan by value and JAX type."""
+    def equal(cls, a: Any, b: Any) -> bool:
+        """Compare integer settings from separate traces of the loss scan.
+
+        Args:
+            a: A parameter value from the vocabulary loss pattern.
+            b: The corresponding value from the model.
+
+        Returns:
+            True for typed integers with the same JAX type and value.
+            Other settings follow the usual FlexTape comparison.
+        """
         if type(a) is type(b) and isinstance(a, int) and hasattr(a, "aval"):
             return bool(a.aval == b.aval and int(a) == int(b))
-        return super()._equal(a, b)
+        return super().equal(a, b)
 
     @classmethod
     def match_inputs(

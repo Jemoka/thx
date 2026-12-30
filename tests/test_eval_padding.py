@@ -53,7 +53,7 @@ class DummyInference:
         self.local_replicas = 1
         self.per_device_batch_size = batch_unit
         self.block_size = block_size
-        self.mesh = Mesh(np.array(jax.devices()).reshape((1,)), (Axis.BATCH,))
+        self.mesh = Mesh(np.array(jax.devices()).reshape((1, 1, 1)), (Axis.DATA, Axis.EXPERT, Axis.SHARD))
         scalar_sharding = NamedSharding(self.mesh, P())
         self.state = DummyState(
             params=jax.device_put(jnp.array(0, dtype=jnp.int32), scalar_sharding)

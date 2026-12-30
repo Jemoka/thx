@@ -302,11 +302,28 @@ class Combobulation(BaseModel):
         fsdp: bool = False,
         zero: bool = True,
         activation_checkpointing: bool = False,
+        ep: int = 1,
     ) -> Self:
-        """Set parallelism for every job in this execution."""
+        """Set parallelism for every job in this execution.
+
+        Args:
+            tp: Devices that split each tensor within a replica.
+            fsdp: Shard stored parameters across replicas. Requires `zero=True`.
+            zero: Shard optimizer state across replicas.
+            activation_checkpointing: Recompute activations during backpropagation.
+            ep: Replicas that share a set of experts. Use 1 to keep all
+                experts on each replica.
+
+        Returns:
+            A new execution with the requested sharding settings.
+
+        Raises:
+            ValueError: If the sharding settings are invalid.
+        """
         return self._replace(
             sharding=ShardingPolicy(
                 tp=tp,
+                ep=ep,
                 fsdp=fsdp,
                 zero=zero,
                 activation_checkpointing=activation_checkpointing,

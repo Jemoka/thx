@@ -110,10 +110,63 @@ class LogitRMS(MyTrainer):
         return logits, loss, {**meta, "logit_rms": rms}
 ```
 
+## Add a loss from a layer
+
+Suppose you want to discourage a router from producing very large
+scores. Give the mean squared score a weight of `0.01` in the training
+loss. The layer can report the weighted penalty where it computes the
+scores. You can keep the usual model return value and trainer.
+
+Inside the layer's `__call__()`, let `router_logits` have shape
+`[batch, length, experts]`. The mask `padding_mask` has shape
+`[batch, length]` and `True` keeps a token.
+
+```python
+import jax.numpy as jnp
+
+# Apply each token's mask to all its experts.
+keep = jnp.expand_dims(padding_mask, axis=-1)
+scores = jnp.where(keep, router_logits.astype(jnp.float32), 0.0)
+per_token = jnp.mean(jnp.square(scores), axis=-1)
+
+# An entirely padded batch contributes zero.
+denominator = jnp.maximum(padding_mask.sum(), 1)
+penalty = 0.01 * per_token.sum() / denominator
+self.sow("aux", "loss", {"router": penalty})
+```
+
+`BaseTrainer.compute_gradients()` adds the penalty to the loss returned
+by `forward()` **inside** `jax.value_and_grad`. The router therefore
+receives gradients from both. Adding the penalty to the returned loss
+yourself would count it twice. Other entries in `aux`, such as
+`features`, only affect the loss if you use them in a calculation.
+If you override `forward()`, keep `meta["aux"]` in the returned metadata
+so the trainer can find the penalties.
+
+Report a flat dictionary of real scalars with their weights already
+applied. Give each term a nonempty string name. The trainer reserves
+`main` for the loss returned by `forward()`. Within each microbatch
+it adds every contribution with the same name, even from different
+layers or repeated calls to one layer.
+
+| Microbatch | Main loss | First router | Second router | Router total |
+| --- | ---: | ---: | ---: | ---: |
+| First | 2.00 | 0.01 | 0.09 | 0.10 |
+| Second | 4.00 | 0.04 | 0.04 | 0.08 |
+| Mean | 3.00 | 0.025 | 0.065 | 0.09 |
+
+Here the training log shows `train/loss/main = 3.00` and
+`train/loss/router = 0.09`. The loss returned by `train_step()` is
+`3.09`, logged as `train/loss`. Leave `train/loss` and `train/loss/<name>`
+for the trainer when naming your own metrics. Validation uses only the
+loss returned by `forward()`.
+
 ## Extend step metadata
 
-Both steps return `scalars`, a flat dictionary of logging metrics from the
-final microbatch. The loss still accounts for every microbatch.
+Both steps return `scalars`, a flat dictionary of logging metrics.
+Ordinary scalar measurements come from the final microbatch.
+[Training losses](#add-a-loss-from-a-layer) are averaged over all
+microbatches.
 
 - `train_step()` returns `aux` separately so a subclass can update state
   using all microbatches. The compiled training loop discards `aux` after

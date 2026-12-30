@@ -23,7 +23,7 @@ evaluations, and analyses, or change its forward computation.
 | Change sublayers and residual connections | `Block` | [Transformer blocks](block.md) |
 | Combine attention components or add a backend | `Attention` or `Builtin` | [Attention](attention/index.md) |
 | Change the feed-forward computation | `MLP` | [MLP](mlp.md) |
-| Change expert selection or expert implementations | `MoE` | [Mixture of experts](moe.md) |
+| Change expert selection or expert implementations | `MoE` | [Mixture of experts](moe/index.md) |
 
 ## Reusable Modules
 

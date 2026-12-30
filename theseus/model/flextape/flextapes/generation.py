@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from jax import Array, lax
 from jax.extend import core
 
+from theseus.base.axis import Axis
 from theseus.model.flextape import FlexTape
 from theseus.registry import flextape
 
@@ -59,8 +60,17 @@ class SplitProjection(FlexTape):
                     yield x.aval, table, eq.outvars[0]
 
     @staticmethod
-    def _last_rows(producers: Graph) -> Iterable[Any]:
-        """Find operations that keep just the last token of each sequence."""
+    def last_row_sources(producers: Graph) -> Iterable[Any]:
+        """Find the full sequences from which callers select the last token.
+
+        Args:
+            producers: Graph variables mapped to the operations that produced them.
+
+        Yields:
+            The input variable of each slice that keeps only the last row
+            on the token axis. For ``scores[:, -1:, :]``, this is ``scores``
+            with all token positions still present.
+        """
         for eq in producers.values():
             if eq.primitive is not lax.slice_p:
                 continue
@@ -106,7 +116,7 @@ class SplitProjection(FlexTape):
         if (
             not mesh.empty
             and mesh.size > 1
-            and (mesh.manual_axes or mesh.shape.get("batch") != mesh.size)
+            and (mesh.manual_axes or mesh.shape.get(Axis.DATA) != mesh.size)
         ):
             return
         prompts = cls._prompt_lengths(producers)
@@ -116,7 +126,7 @@ class SplitProjection(FlexTape):
             v for eq in producers.values() for v in eq.invars if isinstance(v, core.Var)
         )
         selected = set()
-        for value in cls._last_rows(producers):
+        for value in cls.last_row_sources(producers):
             while uses[value] == 1 and value in producers:
                 eq = producers[value]
                 if eq.primitive is lax.dot_general_p:

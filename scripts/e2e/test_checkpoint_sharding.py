@@ -29,7 +29,8 @@ def run_worker(args):
     from jax.sharding import NamedSharding, PartitionSpec as P
     from loguru import logger
 
-    from theseus.base import Axis, ExecutionSpec, ShardingPolicy
+    from theseus.base.axis import BATCH_AXES
+    from theseus.base import ExecutionSpec, ShardingPolicy
     from theseus.config import build, configuration
     from theseus.model.models import GPT
     from theseus.training.base import BaseTrainer, BaseTrainerConfig
@@ -90,7 +91,7 @@ def run_worker(args):
                     "y": (tokens + 1) % 32,
                     "padding_mask": np.ones_like(tokens),
                 },
-                NamedSharding(trainer.mesh, P(None, Axis.BATCH, None)),
+                NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)),
             )
             key = jax.random.PRNGKey(19)
             if args.action == "save":

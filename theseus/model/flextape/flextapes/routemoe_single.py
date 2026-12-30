@@ -28,8 +28,7 @@ class SelectOne(FlexTape):
     and signed zeros may give a different ordering.
 
     References:
-        ``theseus.model.moe.base.MoE._select_experts`` selects
-        experts by score and normalizes the winning scores.
+        ``jax.lax.top_k`` breaks ties by choosing the lower index first.
     """
 
     @staticmethod
@@ -128,8 +127,7 @@ class SingletonSoftmax(FlexTape):
     give NaN, but their gradients can differ.
 
     References:
-        ``theseus.model.moe.base.MoE._select_experts`` selects
-        experts by score and normalizes the winning scores.
+        ``jax.nn.softmax`` divides by the sum over the chosen axis.
     """
 
     @classmethod

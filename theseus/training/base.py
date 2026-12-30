@@ -1025,6 +1025,14 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             in_shardings=(jax.tree.map(lambda x: x.format, self.state), data_shard),
             # Process zero writes the complete artifact from one local replica.
             out_shardings=(None, None, None, replicated),
+            # XLA GPU can give several copies of the nested loss loop the same
+            # body, which breaks alias analysis. Disable double buffering only
+            # for validation so training can still overlap communication.
+            compiler_options=(
+                {"xla_disable_hlo_passes": "loop-double-buffer-transformer"}
+                if self.mesh.devices.flat[0].platform == "gpu"
+                else None
+            ),
         )
 
         def valid_step_wrapper(

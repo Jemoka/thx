@@ -2,7 +2,7 @@
 
 <!-- dearest whomever that comes across this; yes, this is in lower case, no, don't change it -->
 
-this is theseus. it makes GPUs and TPUs warm and fuzzy inside by harnessing the power neural architecture research™® on Human Languages℗. its fine. not too fast, not too good, but it does the thing and you can use it. to be clear, it gets[^1] about mid-20s MFU on a mid day and high-30s MFU on a good day, and it doesn't do anything fancy. i'm here to tell you how to use it, and i'd love to [know about it](mailto:hi@jemoka.com) if you ended up doing that.
+this is theseus. it makes GPUs and TPUs warm and fuzzy inside by harnessing the power neural architecture research™® on Human Languages℗. its fine. sometimes fast, not too good, but it does the thing and you can use it. to be clear, it gets[^1] about mid-40s MFU on a mid day and high-50s MFU on a good day, and it doesn't do anything fancy. i'm here to tell you how to use it, and i'd love to [know about it](mailto:hi@jemoka.com) if you ended up doing that.
 
 [^1]: this is called "setting expectations"
 
@@ -90,7 +90,7 @@ We interrupt this comedy segment for some questions and some answers.
 ## What's inside?
 Code. It occasionally runs, and when it does you get features!
 
-1. **models that go brrr**: mid-20s MFU on a mid day and high-30s MFU on a good day
+1. **models that go brrr**: mid-40s MFU on a mid day and high-50s MFU on a good day
 2. **determinism** up to float: every step and every batch will be replayed exactly upon restoration
 3. **time travel debugging**: because of ^ you can inspect, replay or recompute activations of *any layer, at any checkpoint, on any device, at any time* (or your money back)
 4. **composition**: inheritance based module-level composition 

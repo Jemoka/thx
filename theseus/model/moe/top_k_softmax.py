@@ -53,11 +53,12 @@ class TopKSoftmaxMoE(MoE):
 
     #### routing ####
 
-    def route(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def route(self, x: jax.Array, **kwargs: Any) -> tuple[jax.Array, jax.Array]:
         """Normalize the router logits over the chosen experts for each token.
 
         Args:
             x: Token embeddings shaped `[batch, length, width]`.
+            **kwargs: Layer arguments forwarded by `MoE`, unused here.
 
         Returns:
             A pair `(weights, expert_ids)`, both shaped

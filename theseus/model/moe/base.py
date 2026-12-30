@@ -124,11 +124,16 @@ class MoE(Module):
 
     #### routing ####
 
-    def route(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def route(self, x: jax.Array, **kwargs: Any) -> tuple[jax.Array, jax.Array]:
         """Select the highest-scoring experts for each token.
 
         Args:
             x: Token embeddings shaped `[batch, length, width]`.
+            **kwargs: The layer passes `padding_mask`, `deterministic` and any
+                extra block arguments. The default router ignores them.
+                For a per-token loss, `padding_mask` has shape `[batch, length]`
+                with True for real tokens, or is None to keep every token.
+                Use `deterministic` to disable routing noise at inference.
 
         Returns:
             A pair `(weights, expert_ids)`. Both arrays have shape
@@ -278,7 +283,7 @@ class MoE(Module):
             deterministic: Disable dropout in the experts.
             padding_mask: Boolean array shaped `[batch, length]`. True marks
                 a real token. By default all tokens are real.
-            **kwargs: Other block arguments, ignored by this layer.
+            **kwargs: Extra block arguments passed through to `route()`.
 
         Returns:
             The weighted sum of expert outputs for each token, shaped like `x`.
@@ -305,7 +310,9 @@ class MoE(Module):
             # An unused embedding can still spoil the router's weight gradient.
             x = jnp.where(padding_mask[..., None], x, 0)
 
-        weights, expert_ids = self.route(x)
+        weights, expert_ids = self.route(
+            x, padding_mask=padding_mask, deterministic=deterministic, **kwargs
+        )
         expected = (batch, length, self.experts_per_token)
         if weights.shape != expected or expert_ids.shape != expected:
             raise ValueError("Expected one weight and ID per token and expert choice")

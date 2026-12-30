@@ -14,7 +14,7 @@ Choose the smallest change that does what you need.
 | `components()` | The classes whose configuration fields you need, including the [expert](expert.md). |
 | `setup_experts()` | The result of calling `self.make_experts_with(YourMLP)` with the expert class. |
 | `setup_router()` | A layer that gives each token one score per expert. |
-| `route(x)` | A pair of [weights and expert IDs](router.md#choose-the-experts) for every token. |
+| `route(x, **kwargs)` | A pair of [weights and expert IDs](router.md#choose-the-experts) for every token. |
 
 For example, to use SwiGLU you only need to change the first two methods.
 The existing router can score the same tokens and combine their answers

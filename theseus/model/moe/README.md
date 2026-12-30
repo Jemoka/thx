@@ -38,11 +38,18 @@ class LlamaMoE(MoE):
 Nice. LlamaMLP, it do be MoE.
 
 ## Extension Points
-Below!
+
+Here's what the default layer does. Copy just the methods you want to
+change. Keep `**kwargs` on `route()` so the block can pass through its
+arguments, including `deterministic` for routers that add noise in training.
 
 ```python
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+
+from theseus.model.layers.mlp import MLP
 from theseus.model.moe import MoE
-from theseus.model.layers.somewhere import YourMLP
 
 
 class YourMoE(MoE):
@@ -55,7 +62,7 @@ class YourMoE(MoE):
         Returns:
             The list of module classes to configure, including your MLP.
         """
-        return [YourMLP]
+        return [MLP]
 
     def setup_experts(self):
         """Choose the MLP each expert runs.
@@ -67,7 +74,7 @@ class YourMoE(MoE):
         Returns:
             One module that runs all the experts, each with its own weights.
         """
-        return self.make_experts_with(YourMLP)
+        return self.make_experts_with(MLP)
 
     def setup_router(self):
         """Build the layer that scores experts for each token.
@@ -75,13 +82,20 @@ class YourMoE(MoE):
         Returns:
             A module that maps a token vector to one score per expert.
         """
-        return super().setup_router()
+        return nn.Dense(
+            self.num_experts,
+            use_bias=False,
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
+            kernel_init=nn.initializers.normal(stddev=0.02),
+        )
 
-    def route(self, x):
+    def route(self, x, **kwargs):
         """Choose experts and decide how much each answer contributes.
 
         Args:
             x: Token vectors with shape [batch, length, width].
+            **kwargs: padding_mask, deterministic and any extra block arguments.
 
         Returns:
             A pair (weights, expert_ids). Both have shape
@@ -89,8 +103,56 @@ class YourMoE(MoE):
             with the expert ID in the same position. IDs run from
             0 through num_experts - 1 across the whole layer.
         """
-        return super().route(x)
+        # Score every expert. Shape [batch, length, num_experts].
+        logits = self.router(x).astype(jnp.float32)
+
+        # Add a router loss here. Use kwargs["padding_mask"] to average
+        # over real tokens. True keeps a token and None keeps them all.
+
+        # Normalize over all experts so even a single winner has a gradient.
+        probabilities = jax.nn.softmax(logits, axis=-1)
+
+        # Choose which experts run. Lower IDs win ties.
+        order = jnp.argsort(probabilities, descending=True, stable=True)
+        ids = order[..., : self.experts_per_token]
+
+        # Choose how much of each answer to keep.
+        weights = jnp.take_along_axis(probabilities, ids, axis=-1)
+        return weights, ids
 ```
+
+### Want an auxiliary loss?
+
+For router z-loss, import `mean_nonpadding` from `theseus.model.utils` and
+insert this right after computing `logits` in `route()` above.
+
+```python
+if (
+    self.is_mutable_collection("aux")
+    and not self.is_initializing()
+    and not kwargs["deterministic"]
+):
+    z = jax.nn.logsumexp(logits, axis=-1)
+    penalty = 1e-3 * mean_nonpadding(z**2, kwargs["padding_mask"])
+    self.sow("aux", "loss", {"router_z": penalty})
+```
+
+The [trainer](../../../docs/How-to/adding/extending/moe/training.md#add-a-router-loss)
+adds the penalty before taking gradients, accumulates it across layers
+and logs `train/loss/router_z`. An entirely padded batch contributes zero.
+
+### Want a different gradient estimator?
+
+Suppose you pick one expert per token and want its full answer, but you
+want the weight to have the gradient of the winning probability.
+Insert this straight-through estimator just before `return weights, ids`.
+
+```python
+weights = 1.0 + (weights - jax.lax.stop_gradient(weights))
+```
+
+The subtraction gives zero in the forward pass. Only the first copy of
+`weights` contributes a gradient. The expert IDs stay discrete.
 
 ## How?
 Don't ask (me anyways. ask your agent).

@@ -10,6 +10,7 @@ from theseus.model.axes import Axes
 from theseus.model.layers.mlp import MLP, QwenMLP
 from theseus.model.moe.base import MoE
 from theseus.model.moe.utils import ExpertExchange
+from theseus.model.utils import mean_nonpadding
 
 
 @pytest.mark.parametrize("selected", [1, 2])
@@ -41,6 +42,45 @@ def test_route_preserves_full_softmax_probabilities_and_gradients(selected):
         _, (probabilities, indices) = loss(jnp.zeros_like(kernel))
         np.testing.assert_array_equal(indices, jnp.broadcast_to(jnp.arange(selected), indices.shape))
         np.testing.assert_array_equal(probabilities, 1 / 8)
+
+
+def test_router_loss_uses_layer_arguments():
+    """A router can scale a training loss and exclude padding from its gradient."""
+    class RegularizedMoE(MoE):
+        def route(self, x, **kwargs):
+            """Report the weighted z-loss on real tokens during training."""
+            if not kwargs["deterministic"] and not self.is_initializing():
+                z = jax.nn.logsumexp(self.router(x), axis=-1)
+                penalty = kwargs["z_weight"] * mean_nonpadding(z**2, kwargs["padding_mask"])
+                self.sow("aux", "loss", {"router_z": penalty})
+            return super().route(x, **kwargs)
+
+    config = build(*RegularizedMoE.gather())
+    config.architecture.n_embd = 4
+    config.architecture.dtype.activation = "float32"
+    with configuration(config):
+        layer = configure(RegularizedMoE)
+        x = jnp.eye(4)[None]
+        variables = layer.init(jax.random.key(0), x)
+
+        def loss(params, mask):
+            _, reports = layer.apply(
+                params, x, padding_mask=mask, z_weight=0.25, mutable=["aux"]
+            )
+            return reports["aux"]["loss"][0]["router_z"]
+
+        # Each one-hot token selects one row of the router kernel.
+        kernel = variables["params"]["router"]["kernel"]
+        z = jax.nn.logsumexp(kernel, axis=-1)
+        keep = jnp.array([[True, False, True, False]])
+        penalty, grads = jax.value_and_grad(loss)(variables, keep)
+        np.testing.assert_allclose(penalty, 0.25 * jnp.mean(z[::2] ** 2))
+        expected = jnp.where(keep.T, 0.25 * z[:, None] * jax.nn.softmax(kernel), 0)
+        np.testing.assert_allclose(grads["params"]["router"]["kernel"], expected, rtol=1e-6)
+        np.testing.assert_allclose(loss(variables, None), 0.25 * jnp.mean(z**2))
+        assert loss(variables, jnp.zeros_like(keep)) == 0
+        _, reports = layer.apply(variables, x, deterministic=True, mutable=["aux"])
+        assert "loss" not in reports.get("aux", {})
 
 
 class SwiGLUExperts(MoE):

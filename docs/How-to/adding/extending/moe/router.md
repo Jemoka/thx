@@ -9,14 +9,20 @@ answer contributes**.
 | To change… | Override on [`MoE`](../../../../Reference/model/moe/base.md) |
 | --- | --- |
 | The network that produces a score for each expert | `setup_router()` |
-| Which scores win or how you weight their answers | `route(x)` |
+| Which scores win or how you weight their answers | `route(x, **kwargs)` |
 | What each expert does with the token | [`setup_experts()`](expert.md) |
 
 ## Choose the experts
 
-`route(x)` receives token embeddings of shape `[batch, length, width]`.
+`route(x, **kwargs)` receives token embeddings of shape `[batch, length, width]`.
 Call `self.router(x)` to get logits of shape `[batch, length, num_experts]`.
 A logit is the raw score before you turn it into a weight.
+
+Keep `**kwargs` in your override even if you only need `x`. The layer
+passes `deterministic`, `padding_mask` and any extra block arguments.
+For a [router loss](training.md#add-a-router-loss), use `kwargs["padding_mask"]`
+to exclude padding. It has shape `[batch, length]` with `True` for real
+tokens, or is `None` when every token counts.
 
 Return `(weights, expert_ids)` in that order. Both arrays have shape
 `[batch, length, experts_per_token]`. Match each floating-point weight
@@ -52,7 +58,7 @@ from theseus.model.moe import MoE
 
 
 class SigmoidMoE(MoE):
-    def route(self, x):
+    def route(self, x, **kwargs):
         logits = self.router(x).astype(jnp.float32)
         scores = jax.nn.sigmoid(logits)
 
@@ -63,7 +69,9 @@ class SigmoidMoE(MoE):
         return weights, ids
 ```
 
-You can check just the router with Linen's `method` argument.
+You can check just the router with Linen's `method` argument. This
+bypasses `MoE.__call__()`, so pass any arguments your router reads
+directly to `apply()`. This example only uses `x`.
 Use an identity matrix for the router weights so the four numbers in
 our token become the four logits. The largest is 2 at expert 2.
 The next is 0 at expert 0.

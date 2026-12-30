@@ -101,7 +101,7 @@ class AdaptiveMoE(MoE):
             jnp.float32,
         )
 
-    def route(self, x):
+    def route(self, x, **kwargs):
         logits = self.router(x).astype(jnp.float32)
         scores = jax.nn.softmax(logits, axis=-1)
         priority = scores + jax.lax.stop_gradient(self.selection_bias)
@@ -155,8 +155,8 @@ from theseus.model.moe import MoE
 
 
 class RegularizedMoE(MoE):
-    def route(self, x):
-        choices = super().route(x)
+    def route(self, x, **kwargs):
+        choices = super().route(x, **kwargs)
         if self.is_mutable_collection("aux") and not self.is_initializing():
             kernel = self.router.get_variable("params", "kernel")
             penalty = 0.01 * jnp.mean(jnp.square(kernel.astype(jnp.float32)))

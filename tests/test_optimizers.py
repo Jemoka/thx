@@ -9,7 +9,7 @@ import pytest
 from theseus.config import build, configuration, field, configure
 from theseus.model.module import Module
 from theseus.training.base import BaseTrainer, BaseTrainerConfig
-from theseus.training.optimizers import AdamW, Muon, Optimizer, SGD, SGDConfig
+from theseus.training.optimizers import AdamW, Muon, Optimizer, SGD, SGDConfig, MuonTransform
 
 
 class OptimizerModel(Module):
@@ -113,12 +113,11 @@ def test_default_optimizer_and_custom_config_override():
 @pytest.mark.parametrize("annotated", [False, True])
 def test_muon_factored_state_preserves_only_unreduced_axes(shape, annotated):
     import flax.linen as nn
-    from theseus.training.optimizers.muon import scale_by_muon
 
     names = ("row", "column") if len(shape) == 2 else ("group", "row", "column")
     values = jax.random.normal(jax.random.PRNGKey(7), shape)
     params = {"kernel": nn.LogicallyPartitioned(values, names) if annotated else values}
-    optimizer = scale_by_muon()
+    optimizer = MuonTransform()
     state = optimizer.init(params)
     reference = optimizer.init({"kernel": values})
     reduced = -1 if shape[-2] >= shape[-1] else -2
@@ -145,6 +144,29 @@ def test_muon_factored_state_preserves_only_unreduced_axes(shape, annotated):
             np.testing.assert_allclose(actual, target, rtol=1e-5, atol=1e-7)
 
 
+@pytest.mark.parametrize(
+    "shape, names, variance_names",
+    [
+        ((8, 4), ("row",), ("row",)),
+        ((4, 8), ("row",), (None,)),
+        ((2, 8, 4), ("expert", "row"), ("expert", "row")),
+        ((2, 3, 4, 8), ("layer", "expert", "row"), ("layer", "expert", None)),
+    ],
+)
+def test_muon_short_axis_annotations(shape, names, variance_names):
+    """Omitted trailing axes stay replicated when the variance is factored."""
+    import flax.linen as nn
+
+    values = jax.random.normal(jax.random.PRNGKey(7), shape)
+    boxed = nn.LogicallyPartitioned(values, names)
+    tx = MuonTransform()
+    update, state = tx.update(boxed, tx.init(boxed))
+    reference, _ = tx.update(values, tx.init(values))
+    assert update.names == state.momentum.names == names
+    assert state.second_moment.names == variance_names
+    np.testing.assert_allclose(update.value, reference)
+
+
 def test_sgd_applies_heavy_ball_momentum():
     optimizer = SGD.optimizer(0.1, SGDConfig(momentum=0.5))
     params = jnp.zeros(2)
@@ -154,3 +176,77 @@ def test_sgd_applies_heavy_ball_momentum():
         updates, state = optimizer.update(jnp.ones(2), state, params)
         np.testing.assert_allclose(updates, [expected] * 2, rtol=1e-6)
 
+
+def test_muon_cautious_decay_includes_zero_and_respects_small_signs():
+    """A tiny sign change can switch the entire decay term on or off."""
+    params = jnp.array([[2., 2., -2., -2., 2., -2., 1.]])
+    grads = jnp.array([[1e-7, -1e-7, 1e-7, -1e-7, 0., 0., 1.]])
+    plain = Muon.optimizer(0.001, Muon.config(weight_decay=0.0))
+    decay = Muon.optimizer(0.001, Muon.config(weight_decay=0.1))
+    baseline, _ = jax.jit(plain.update)(grads, plain.init(params), params)
+    actual, _ = jax.jit(decay.update)(grads, decay.init(params), params)
+    # The reference mask uses update * param >= 0 before applying the negative LR.
+    expected = -0.001 * 0.1 * jnp.array([[2., 0., 0., -2., 2., -2., 1.]])
+    np.testing.assert_allclose(actual - baseline, expected, atol=1e-9, rtol=1e-5)
+
+
+def test_muon_stacked_bias_preserves_checkpoint_group():
+    """Master routes a stacked expert bias by rank, like any other matrix."""
+    params = {"experts": {"bias": jnp.ones((4, 8))}, "bias": jnp.ones(8)}
+    tx = Muon.optimizer(0.001, Muon.config())
+    state = tx.init(params)
+    moments = state.inner_states["matrix"].inner_state[0]
+    assert moments.momentum["experts"]["bias"].shape == (4, 8)
+    assert moments.second_moment["experts"]["bias"].shape == (1, 8)
+    assert isinstance(moments.momentum["bias"], optax.MaskedNode)
+
+
+@pytest.mark.parametrize("shape", [(4, 8), (8, 4), (4, 4)])
+def test_polar_express_matches_singular_value_polynomial(shape):
+    """Evaluate the scalar polynomial in float64, independently of Gram products."""
+    from theseus.training.optimizers.muon import _POLAR_COEFFS
+
+    matrices = np.random.default_rng(7).standard_normal((3, *shape)).astype(np.float32)
+    matrices[1] *= 0.01
+    matrices[2] = 0  # Padding must stay finite and leave real matrices unchanged.
+    u, s, vh = np.linalg.svd(matrices.astype(np.float64), full_matrices=False)
+    s /= 1.02 * np.linalg.norm(s, axis=-1, keepdims=True) + 1e-6
+    for a, b, c in _POLAR_COEFFS:
+        s = a * s + b * s**3 + c * s**5
+    expected = (u * s[:, None, :]) @ vh
+
+    with jax.default_matmul_precision("highest"):
+        actual = MuonTransform.polar_express(jnp.asarray(matrices), len(_POLAR_COEFFS))
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+
+
+def test_muon_step_uses_updated_momentum_and_rectangular_scale():
+    grad = jnp.array([[1., -2., 3., -4.]])
+    previous = jnp.array([[3., 2., -1., 4.]])
+    tx = MuonTransform(momentum=0.5, ns_steps=2, beta2=0.75)
+    state = tx.init(grad)._replace(momentum=previous, second_moment=jnp.ones_like(grad))
+    direction, state = tx.update(grad, state)
+    momentum, variance, _ = state
+
+    expected_momentum = (previous + grad) / 2
+    nesterov = (grad + expected_momentum) / 2
+    scaled = 2 * MuonTransform.polar_express(nesterov, 2)  # sqrt(4 / 1)
+    expected_variance = 0.75 + 0.25 * scaled**2
+    normalized = scaled / jnp.sqrt(expected_variance)
+    expected = normalized * (jnp.linalg.norm(scaled) / jnp.linalg.norm(normalized))
+    np.testing.assert_allclose(momentum, expected_momentum)
+    np.testing.assert_allclose(variance, expected_variance, rtol=1e-6)
+    np.testing.assert_allclose(direction, expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("shape", [(3, 8, 4), (3, 4, 8)])
+def test_muon_keeps_expert_matrices_independent(shape):
+    grads = jax.random.normal(jax.random.PRNGKey(12), shape) * 0.1
+    tx = MuonTransform()
+    stacked = tx.init(grads)
+    individual = [tx.init(g) for g in grads]
+    for _ in range(3):
+        actual, stacked = tx.update(grads, stacked)
+        for i, grad in enumerate(grads):
+            expected, individual[i] = tx.update(grad, individual[i])
+            np.testing.assert_allclose(actual[i], expected, rtol=1e-5, atol=1e-6)

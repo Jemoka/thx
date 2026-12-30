@@ -42,6 +42,41 @@ def get_mesh_axes_for(logical_axis: str | None) -> tuple[str, ...]:
     return tuple(name for name in names if name not in mesh.manual_axes)
 
 
+def get_axis_partitions(names: tuple[str | None, ...]) -> dict[str, int]:
+    """Return the number of shards along each partitioned dimension of a tensor.
+
+    Example:
+        For a [4096, 16384] matrix split into two groups of rows and four
+        groups of columns, `get_axis_partitions(("row", "column"))` returns
+        `{"row": 2, "column": 4}`.
+
+    Note:
+        Resolve dimensions together because multiple logical axes may
+        compete for the same physical mesh axis.
+
+    Args:
+        names: Logical dimensions of one tensor, in order.
+
+    Returns:
+        Only dimensions split across multiple devices. An outer `shard_map`
+        has already split its manual axes.
+    """
+    mesh = jax.sharding.get_abstract_mesh()
+    if mesh.empty:
+        return {}
+    # Resolve all dimensions together so Flax applies rule priority once.
+    spec = logical_to_mesh_axes(names)
+    partitions = {}
+    for name, axes in zip(names, spec or (), strict=True):
+        if name is None or not axes:
+            continue
+        axes = (axes,) if isinstance(axes, str) else axes
+        count = prod(mesh.shape[a] for a in axes if a not in mesh.manual_axes)
+        if count > 1:
+            partitions[name] = count
+    return partitions
+
+
 def get_local_size_for(axis: Axes, size: int) -> int:
     """Return the size of a logical axis on each device.
 

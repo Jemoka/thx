@@ -1,15 +1,45 @@
-from dataclasses import dataclass
-from theseus.config import field
-from .base import Optimizer
-from typing import Any, Callable, NamedTuple
+"""Muon with Polar Express orthogonalization and NorMuon variance reduction.
 
+# Distributed Muon
+
+Unbatched Muon processes one kernel at a time and requests a replicated
+layout (`P()`) for its momentum-adjusted gradient before Polar Express.
+Grouped Muon stacks compatible matrices and shards the stack along its
+leading axis. Each device runs Polar Express and NorMuon on whole matrices,
+then redistributes the updates to their original layout.
+
+# Dense GPT benchmark
+
+Full training steps with grouped Muon on 4 H100s using a 6.85B GPT
+(32 layers, width 4096), FP32 parameters and BF16 activations.
+Batch counts 1024-token sequences across all devices.
+
+    Layout             Batch    Tokens/s    Peak GiB/GPU
+    ZeRO                   4       4,774           50.54
+    FSDP + ZeRO            4       5,016           32.11
+    FSDP + ZeRO           16      14,875           47.86
+    TP=4                   4       5,203           37.24
+    TP=4 + ZeRO            4       5,298           38.77
+
+We used synthetic inputs, cuDNN attention, activation checkpointing and
+JAX 0.10.2. Throughput uses the median of eight synchronized steps after
+two warmups. Peak is the highest JAX allocator usage across devices through
+the full-step run.
+"""
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, NamedTuple, cast
+
+from flax.core import meta
 import jax
 import jax.numpy as jnp
 import optax
-import flax.linen as nn
-from flax.core import meta
-from jax.sharding import PartitionSpec as P
 from optax._src import base
+
+from theseus.config import field
+from .base import Optimizer
+from .utils import MatrixGroup
 
 
 # Polar Express coefficients for orthogonalization.
@@ -56,239 +86,197 @@ class MuonConfig:
     clip_global_norm: float = field("optimization/muon/clip_global_norm", default=0.0)
 
 
-class _MuonState(NamedTuple):
+_EMBED_KWS = {"embed", "wte", "wpe", "embedding", "token_embed"}
+_UNEMBED_KWS = {"lm_head", "unembed", "unembedding"}
+
+
+class MuonState(NamedTuple):
+    """Per-parameter momentum, factored variance and shared update count."""
+
     momentum: Any  # pytree matching params: first-moment buffers
     second_moment: Any  # pytree matching params: factored second-moment buffers
     count: Any  # scalar step counter
 
 
-def _polar_express(X: jax.Array, num_steps: int) -> jax.Array:
-    """Polar Express orthogonalization for a 2D matrix (JAX port of the PyTorch kernel).
+@dataclass(frozen=True)
+class MuonTransform:
+    """Apply Nesterov momentum, Polar Express and NorMuon normalization.
 
-    Iteratively applies quintic Newton-Schulz-style iterations to compute the
-    polar factor U of X ≈ U S V^T.  The coefficients maximise the slope at zero
-    so the update is near-orthogonal after `num_steps` passes.
-    """
-    X = X / (jnp.linalg.norm(X) * 1.02 + 1e-6)
-    if X.shape[0] >= X.shape[1]:  # tall matrix
-        for a, b, c in _POLAR_COEFFS[:num_steps]:
-            A = X.T @ X
-            B = b * A + c * (A @ A)
-            X = a * X + X @ B
-    else:  # wide matrix
-        for a, b, c in _POLAR_COEFFS[:num_steps]:
-            A = X @ X.T
-            B = b * A + c * (A @ A)
-            X = a * X + B @ X
-    return X
-
-
-def scale_by_muon(
-    momentum: float = 0.95,
-    ns_steps: int = 5,
-    beta2: float = 0.95,
-) -> base.GradientTransformation:
-    """Core Muon gradient transformation.
-
-    Applies three sequential operations to each update:
-      1. Nesterov momentum (EMA of gradients with look-ahead blend)
-      2. Polar Express orthogonalization for 2-D+ parameters
-      3. NorMuon per-row/col adaptive variance reduction
-
-    Parameters with fewer than 2 dimensions receive only the momentum step.
-
-    Args:
-        momentum: EMA coefficient for the first-moment buffer.
-        ns_steps:  Number of Polar Express iterations (1–5; 5 recommended).
-        beta2:     EMA coefficient for the factored second-moment buffer.
-
-    Returns:
-        An :class:`optax.GradientTransformation`.
+    Attributes:
+        momentum: Decay of the first moment.
+        ns_steps: Number of Polar Express iterations (1–5).
+        beta2: Decay of the factored second moment.
     """
 
-    def init_fn(params: Any) -> _MuonState:
-        mu = jax.tree.map(jnp.zeros_like, params)
+    momentum: float = 0.95
+    ns_steps: int = 5
+    beta2: float = 0.95
 
-        def _make_nu(p: Any) -> Any:
-            annotation = p if isinstance(p, meta.Partitioned) else None
-            value = annotation.value if annotation is not None else p
+    #### initialization ####
+
+    @staticmethod
+    def _factored_axis(shape: Any) -> int:
+        return len(shape) - (1 if shape[-2] >= shape[-1] else 2)
+
+    @staticmethod
+    def _is_boxed_param(node: Any) -> bool:
+        """True for a Flax sharding box around a real array, not a MaskedNode."""
+        return meta.is_axis_metadata(node) and not isinstance(
+            node.value, optax.MaskedNode
+        )
+
+    def init(self, params: Any) -> MuonState:
+        """Initialize the optimizer buffers in the parameter layout.
+
+        Args:
+            params: Parameter tree, optionally carrying Flax logical axes.
+
+        Returns:
+            Zero momentum and variance with the shorter matrix axis reduced.
+        """
+
+        def variance(param: Any) -> Any:
+            box = param if isinstance(param, meta.Partitioned) else None
+            value = box.value if box is not None else param
             shape = list(value.shape)
-            names = list(annotation.names) if annotation is not None else None
+            names = list(box.names) if box is not None else []
             if value.ndim >= 2:
+                axis = self._factored_axis(shape)
+                shape[axis] = 1
                 # The reduced dimension has no logical axis in a factored statistic.
-                reduced = -1 if shape[-2] >= shape[-1] else -2
-                shape[reduced] = 1
-                if names is not None:
-                    names[reduced] = None
-            result = jnp.zeros(shape, dtype=jnp.float32)
+                # A short partition spec omits trailing replicated dimensions.
+                if axis < len(names):
+                    names[axis] = None
+            zeros = jnp.zeros(shape, jnp.float32)
             return (
-                annotation.replace(value=result, names=tuple(names))
-                if annotation is not None and names is not None
-                else result
+                box.replace(value=zeros, names=tuple(names))
+                if box is not None
+                else zeros
             )
 
-        nu = jax.tree.map(_make_nu, params, is_leaf=meta.is_axis_metadata)
-        return _MuonState(momentum=mu, second_moment=nu, count=jnp.zeros([], jnp.int32))
+        mu = jax.tree.map(jnp.zeros_like, params)
+        nu = jax.tree.map(variance, params, is_leaf=self._is_boxed_param)
+        count = jnp.zeros([], jnp.int32)
+        return MuonState(mu, nu, count)
 
-    def update_fn(
-        updates: Any, state: Any, params: Any = None
-    ) -> tuple[Any, _MuonState]:
-        mu, nu, count = state
+    #### whole-matrix operations ####
 
+    @staticmethod
+    def polar_express(matrix: jax.Array, num_steps: int) -> jax.Array:
+        """Polar Express orthogonalization for each trailing 2D matrix (JAX port of the PyTorch kernel).
+
+        Iteratively applies quintic Newton-Schulz-style iterations to compute the
+        polar factor U of X ≈ U S V^T.  The coefficients maximise the slope at zero
+        so the update is near-orthogonal after `num_steps` passes.
+
+        Args:
+            matrix: A batch of matrices shaped [..., rows, columns].
+            num_steps: Number of iterations (1–5).
+
+        Returns:
+            Orthogonalized matrices of the original shape.
+        """
+        norm = jnp.linalg.norm(matrix, axis=(-2, -1), keepdims=True)
+        x = matrix / (norm * 1.02 + 1e-6)
+        # Form the smaller Gram matrix. The leading axes index independent matrices.
+        tall = x.shape[-2] >= x.shape[-1]
+        for a, b, c in _POLAR_COEFFS[:num_steps]:
+            gram = x.mT @ x if tall else x @ x.mT
+            poly = b * gram + c * (gram @ gram)
+            x = a * x + (x @ poly if tall else poly @ x)
+        return cast(jax.Array, x)
+
+    #### optimizer step ####
+
+    def update(
+        self, updates: Any, state: MuonState, params: Any = None
+    ) -> tuple[Any, MuonState]:
+        """Compute directions and update the per-matrix statistics.
+
+        Args:
+            updates: Gradient tree matching the parameters.
+            state: Buffers from initialization or the previous step.
+            params: Optional parameters accepted for Optax compatibility.
+
+        Returns:
+            Update directions in the original layout and the next state.
+        """
         # --- 1. Nesterov momentum (mirrors PyTorch's lerp_ pair) ---
-        new_mu = jax.tree.map(
-            lambda m, g: momentum * m + (1 - momentum) * g,
-            mu,
+        mu = jax.tree.map(
+            lambda m, g: self.momentum * m + (1 - self.momentum) * g,
+            state.momentum,
             updates,
         )
-        g = jax.tree.map(
-            lambda new_m, orig_g: (1 - momentum) * orig_g + momentum * new_m,
-            new_mu,
-            updates,
+        nesterov = jax.tree.map(
+            lambda m, g: (1 - self.momentum) * g + self.momentum * m, mu, updates
         )
-
         # --- 2. Polar Express orthogonalization for matrix params ---
-        def _orth(grad: Any) -> Any:
-            annotation = grad if isinstance(grad, meta.Partitioned) else None
-            grad = annotation.value if annotation is not None else grad
-            if grad.ndim < 2:
-                return annotation if annotation is not None else grad
-            orig_shape = grad.shape
-            g2d = grad.reshape(grad.shape[0], -1).astype(jnp.float32)
-            if meta.global_mesh_defined():
-                # Distributed Muon: orthogonalize the complete momentum-adjusted
-                # matrix, including both data-parallel and TP partitions.
-                g2d = jax.lax.with_sharding_constraint(g2d, P())  # type: ignore[no-untyped-call]
-            g_orth = _polar_express(g2d, ns_steps)
+        # Keep each array with its logical axes, including the factored variance.
+        directions, structure = jax.tree.flatten(nesterov, is_leaf=self._is_boxed_param)
+        variances = jax.tree.leaves(state.second_moment, is_leaf=self._is_boxed_param)
+        for group in MatrixGroup.groups(directions):
+            x = group.stack(directions)
+            variance = group.stack(variances)
+            orth_grad = self.polar_express(x.astype(jnp.float32), self.ns_steps)
             # Rectangular correction: scale by sqrt(max(1, M/N))
             # Flax kernels are [in, out]: the canonical max(1, out/in)**0.5 step
-            # scale is shape[1]/shape[0]
-            rect_scale = jnp.sqrt(jnp.maximum(1.0, g2d.shape[1] / g2d.shape[0]))
-            result = (g_orth * rect_scale).reshape(orig_shape).astype(grad.dtype)
-            if annotation is not None:
-                result = nn.with_logical_constraint(  # type: ignore[attr-defined]
-                    result, annotation.get_partition_spec()
-                )
-                return annotation.replace_boxed(result)
-            return result
+            # scale is shape[-1]/shape[-2]
+            rect_scale = math.sqrt(max(1.0, x.shape[-1] / x.shape[-2]))
+            # --- 3. NorMuon variance reduction ---
+            orth_grad = (orth_grad * rect_scale).astype(x.dtype)
+            grad_f32 = orth_grad.astype(jnp.float32)
+            red_axis = self._factored_axis(orth_grad.shape)
+            reduction_size = orth_grad.shape[red_axis]
+            mean_square = jnp.mean(grad_f32**2, axis=red_axis, keepdims=True)
+            new_variance = (1.0 - self.beta2) * mean_square + self.beta2 * variance
 
-        g = jax.tree.map(_orth, g, is_leaf=meta.is_axis_metadata)
-
-        # --- 3. NorMuon variance reduction ---
-        def _update_nu(grad: Any, v: Any) -> Any:
-            annotation = v if isinstance(v, meta.Partitioned) else None
-            grad = grad.value if isinstance(grad, meta.Partitioned) else grad
-            if grad.ndim < 2:
-                return v
-            v = annotation.value if annotation is not None else v
-            g_f = grad.astype(jnp.float32)
-            if grad.shape[-2] >= grad.shape[-1]:
-                v_mean = jnp.mean(g_f**2, axis=-1, keepdims=True)
-            else:
-                v_mean = jnp.mean(g_f**2, axis=-2, keepdims=True)
-            result = (1 - beta2) * v_mean + beta2 * v
-            return (
-                annotation.replace_boxed(result) if annotation is not None else result
+            # Preserve each matrix's original norm after adaptive scaling.
+            sum_square = mean_square * reduction_size
+            original_norm = jnp.sqrt(jnp.sum(sum_square, axis=(-2, -1), keepdims=True))
+            step_size = jnp.maximum(new_variance, 1e-10) ** -0.5
+            scaled_norm = jnp.sqrt(
+                jnp.sum(sum_square * step_size**2, axis=(-2, -1), keepdims=True)
             )
+            scale = step_size * (original_norm / jnp.maximum(scaled_norm, 1e-10))
+            direction = (orth_grad * scale).astype(x.dtype)
+            group.unstack(direction, directions)
+            group.unstack(new_variance, variances)
+        direction_tree = jax.tree.unflatten(structure, directions)
+        nu = jax.tree.unflatten(structure, variances)
+        return direction_tree, MuonState(mu, nu, state.count + 1)
 
-        new_nu = jax.tree.map(_update_nu, g, nu, is_leaf=meta.is_axis_metadata)
+    #### mixed optimizer ####
 
-        def _apply_normuon(grad: Any, new_v: Any) -> Any:
-            annotation = grad if isinstance(grad, meta.Partitioned) else None
-            grad = annotation.value if annotation is not None else grad
-            if grad.ndim < 2:
-                return annotation if annotation is not None else grad
-            new_v = new_v.value if isinstance(new_v, meta.Partitioned) else new_v
-            g_f = grad.astype(jnp.float32)
-            if grad.shape[-2] >= grad.shape[-1]:
-                v_mean = jnp.mean(g_f**2, axis=-1, keepdims=True)
-                red_dim = grad.shape[-1]
-            else:
-                v_mean = jnp.mean(g_f**2, axis=-2, keepdims=True)
-                red_dim = grad.shape[-2]
+    @staticmethod
+    def label_params(params: Any) -> Any:
+        """Classify each parameter leaf for :func:`optax.multi_transform`.
 
-            v_norm = jnp.sqrt(jnp.sum(v_mean * red_dim))
-            step_size = jnp.maximum(new_v, 1e-10) ** -0.5
-            scaled_sq = (v_mean * red_dim) * step_size**2
-            v_norm_new = jnp.sqrt(jnp.sum(scaled_sq))
-            final_scale = step_size * (v_norm / jnp.maximum(v_norm_new, 1e-10))
-            result = (grad * final_scale).astype(grad.dtype)
-            return (
-                annotation.replace_boxed(result) if annotation is not None else result
-            )
+        Labels:
+          ``'matrix'``      – 2-D+ params that are not embeddings/output (→ Muon)
+          ``'embedding'``   – 2-D params whose path contains an embedding keyword
+          ``'unembedding'`` – 2-D params whose path contains an unembedding keyword
+          ``'scalar'``      – 0-D or 1-D params (biases, norms, scalars)
 
-        g = jax.tree.map(_apply_normuon, g, new_nu, is_leaf=meta.is_axis_metadata)
+        The path matching is intentionally conservative and keyword-based; pass a
+        custom ``param_labels`` callable to :func:`muon` for non-standard layouts.
+        """
 
-        return g, _MuonState(momentum=new_mu, second_moment=new_nu, count=count + 1)
+        def _classify(path: Any, leaf: jax.Array | meta.Partitioned[jax.Array]) -> str:
+            path_str = ".".join(
+                k.key if hasattr(k, "key") else str(k) for k in path
+            ).lower()
+            value = leaf.value if isinstance(leaf, meta.Partitioned) else leaf
+            if value.ndim <= 1:
+                return "scalar"
+            if any(kw in path_str for kw in _UNEMBED_KWS):
+                return "unembedding"
+            if any(kw in path_str for kw in _EMBED_KWS):
+                return "embedding"
+            return "matrix"
 
-    return base.GradientTransformation(init_fn, update_fn)
-
-
-def _cautious_weight_decay(weight_decay: float) -> base.GradientTransformation:
-    """Apply weight decay only where the update and parameter agree in sign.
-
-    This is the "cautious" variant from the reference implementation:
-      update += weight_decay * param * (sign(update) == sign(param))
-    """
-
-    def init_fn(params: Any) -> tuple[()]:
-        return ()
-
-    def update_fn(updates: Any, state: Any, params: Any = None) -> tuple[Any, Any]:
-        if params is None or weight_decay == 0.0:
-            return updates, state
-
-        def _apply(u: jax.Array, p: jax.Array) -> jax.Array:
-            mask = (u * p >= 0).astype(u.dtype)
-            return u + weight_decay * p * mask
-
-        return jax.tree.map(_apply, updates, params), state
-
-    return base.GradientTransformation(init_fn, update_fn)
-
-
-# ---------------------------------------------------------------------------
-# Default parameter labeller
-# ---------------------------------------------------------------------------
-
-_EMBED_KWS = {"embed", "wte", "wpe", "embedding", "token_embed"}
-_UNEMBED_KWS = {"lm_head", "unembed", "unembedding"}
-
-
-def _label_params(params: Any) -> Any:
-    """Classify each parameter leaf for :func:`optax.multi_transform`.
-
-    Labels:
-      ``'matrix'``      – 2-D+ params that are not embeddings/output (→ Muon)
-      ``'embedding'``   – 2-D params whose path contains an embedding keyword
-      ``'unembedding'`` – 2-D params whose path contains an unembedding keyword
-      ``'scalar'``      – 0-D or 1-D params (biases, norms, scalars)
-
-    The path matching is intentionally conservative and keyword-based; pass a
-    custom ``param_labels`` callable to :func:`muon` for non-standard layouts.
-    """
-
-    def _classify(path: Any, leaf: jax.Array | meta.Partitioned[jax.Array]) -> str:
-        path_str = ".".join(
-            k.key if hasattr(k, "key") else str(k) for k in path
-        ).lower()
-        value = leaf.value if isinstance(leaf, meta.Partitioned) else leaf
-        if value.ndim <= 1:
-            return "scalar"
-        if any(kw in path_str for kw in _UNEMBED_KWS):
-            return "unembedding"
-        if any(kw in path_str for kw in _EMBED_KWS):
-            return "embedding"
-        return "matrix"
-
-    return jax.tree_util.tree_map_with_path(
-        _classify, params, is_leaf=meta.is_axis_metadata
-    )
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+        return jax.tree_util.tree_map_with_path(
+            _classify, params, is_leaf=meta.is_axis_metadata
+        )
 
 
 def muon(
@@ -302,13 +290,14 @@ def muon(
     NorMuon variance reduction) to matrix-shaped parameters, and standard
     AdamW to embedding, unembedding, and scalar parameters.  Each group is
     scaled by its own LR multiplier relative to the base schedule.
+    Weight decay is applied only to the Muon parameter group.
 
     Args:
         lr:           Base LR schedule (``step → float``) or constant float.
                       Matrix params receive ``lr * cfg.matrix_lr_multiplier``.
         cfg:          :class:`MuonConfig` with all hyperparameters.
         param_labels: Optional callable ``params → labels_pytree``.  If
-                      ``None``, :func:`_label_params` is used (path-keyword
+                      ``None``, :meth:`MuonTransform.label_params` is used (path-keyword
                       heuristic).  Pass a custom callable for architectures
                       with non-standard naming.
 
@@ -321,9 +310,30 @@ def muon(
             return lambda step: lr(step) * multiplier
         return lr * multiplier
 
+    weight_decay = cfg.weight_decay
+
+    def _cautious_weight_decay(
+        updates: Any, state: Any, params: Any = None
+    ) -> tuple[Any, Any]:
+        """Apply weight decay only where the update and parameter agree in sign.
+
+        This is the "cautious" variant from the reference implementation:
+          update += weight_decay * param * (update * param >= 0)
+        """
+
+        if params is None or weight_decay == 0.0:
+            return updates, state
+
+        def _apply(u: jax.Array, p: jax.Array) -> jax.Array:
+            mask = (u * p >= 0).astype(u.dtype)
+            return u + weight_decay * p * mask
+
+        return jax.tree.map(_apply, updates, params), state
+
+    transform = MuonTransform(cfg.momentum, cfg.ns_steps, cfg.muon_beta2)
     matrix_tx = optax.chain(
-        scale_by_muon(cfg.momentum, cfg.ns_steps, cfg.muon_beta2),
-        _cautious_weight_decay(cfg.weight_decay),
+        base.GradientTransformation(transform.init, transform.update),
+        base.GradientTransformation(lambda _: (), _cautious_weight_decay),
         optax.scale_by_learning_rate(_scaled(cfg.matrix_lr_multiplier)),
     )
 
@@ -341,7 +351,9 @@ def muon(
             "unembedding": _adamw_tx(cfg.unembedding_lr_multiplier),
             "scalar": _adamw_tx(cfg.scalar_lr_multiplier),
         },
-        param_labels=param_labels if param_labels is not None else _label_params,
+        param_labels=param_labels
+        if param_labels is not None
+        else MuonTransform.label_params,
     )
     if cfg.clip_global_norm > 0:
         return optax.chain(optax.clip_by_global_norm(cfg.clip_global_norm), tx)

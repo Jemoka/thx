@@ -227,27 +227,97 @@ def test_nondivisible_parameter_partition_fails_before_allocation(
 
 @pytest.mark.parametrize("rows,columns", [(8, 4), (4, 8)])
 def test_muon_factored_moments_drop_reduced_axis(trainer_factory, rows, columns):
-    trainer = trainer_factory(ShardingPolicy(tp=2), "muon", rows=rows, columns=columns)
-    batch = jax.device_put(
-        {
-            "x": np.ones((1, 4, rows), np.float32),
-            "y": np.zeros((1, 4, columns), np.float32),
-            "padding_mask": np.ones((1, 4, columns), np.int32),
-        },
-        NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)),
+    baseline = trainer_factory(
+        ShardingPolicy(zero=False), "muon", rows=rows, columns=columns
     )
-    step = trainer._make_train_step()
-    hlo = step.lower(trainer.state, batch, jax.random.PRNGKey(0), 1).compile().as_text()
-    assert "all-gather" in hlo.lower()
-    trainer.state, *_ = step(trainer.state, batch, jax.random.PRNGKey(0), 1)
-    for path, leaf in jax.tree_util.tree_flatten_with_path(trainer.state.opt_state)[0]:
-        if "second_moment" in jax.tree_util.keystr(
-            path
-        ) and "kernel" in jax.tree_util.keystr(path):
-            assert leaf.shape == ((rows, 1) if rows >= columns else (1, columns))
-            assert leaf.sharding.spec == (
-                P(None, None) if rows >= columns else P(None, (Axis.SHARD, *BATCH_AXES))
+    trainer = trainer_factory(
+        ShardingPolicy(tp=2, zero=True, fsdp=True), "muon", rows=rows, columns=columns
+    )
+    host = {
+        "x": np.arange(4 * rows, dtype=np.float32).reshape(1, 4, rows) / 16,
+        "y": np.zeros((1, 4, columns), np.float32),
+        "padding_mask": np.ones((1, 4, columns), np.int32),
+    }
+    b_batch = jax.device_put(host, NamedSharding(baseline.mesh, P(None, BATCH_AXES, None)))
+    t_batch = jax.device_put(host, NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)))
+    b_step = baseline._make_train_step()
+    t_step = trainer._make_train_step()
+    baseline.state, *_ = b_step(baseline.state, b_batch, jax.random.PRNGKey(0), 1)
+    trainer.state, *_ = t_step(trainer.state, t_batch, jax.random.PRNGKey(0), 1)
+    assert_values(trainer.state.params, baseline.state.params)
+    moments = trainer.state.opt_state.inner_states["matrix"].inner_state[0]
+    reference = baseline.state.opt_state.inner_states["matrix"].inner_state[0]
+    variance = moments.second_moment["kernel"]
+    assert variance.value.shape == ((rows, 1) if rows >= columns else (1, columns))
+    assert variance.value.sharding.spec == (
+        P(None, None) if rows >= columns else P(None, (Axis.SHARD, *BATCH_AXES))
+    )
+    assert_values(variance.value, reference.second_moment["kernel"].value)
+
+
+def muon_batch(trainer):
+    """Place the same four sequences on each trainer's mesh."""
+    tokens = np.arange(32, dtype=np.int32).reshape(1, 4, 8) % 32
+    host = {"x": tokens, "y": (tokens + 1) % 32, "padding_mask": np.ones_like(tokens)}
+    return jax.device_put(host, NamedSharding(trainer.mesh, P(None, BATCH_AXES, None)))
+
+
+@pytest.mark.parametrize(
+    "model, tolerance",
+    [
+        (models.GPT, 2e-5),
+    ],
+)
+def test_muon_resume_with_sharded_updates(tmp_path, trainer_factory, model, tolerance):
+    """Resume a replicated checkpoint with TP and FSDP, including uneven groups."""
+    cfg = build(*model.gather())
+    cfg.architecture.n_layers = 3
+    cfg.architecture.n_embd = 16
+    cfg.architecture.n_head = 4
+    cfg.architecture.vocab_size = 32
+    cfg.architecture.block_size = 8
+    cfg.architecture.pos_embed.type = "rope"
+    if model is models.GPT:
+        cfg.architecture.bias = False
+    cfg.architecture.dropout = 0.0
+    cfg.architecture.dtype.activation = "float32"
+    cfg.architecture.dtype.param = "float32"
+
+    with configuration(cfg):
+        instance = configure(model)
+        kind = instance.affinity or BaseTrainer
+        source = trainer_factory(
+            ShardingPolicy(zero=False), "muon", model=instance, kind=kind
+        )
+        target = trainer_factory(
+            ShardingPolicy(tp=2, zero=True, fsdp=True), "muon", model=instance, kind=kind
+        )
+        step = source._make_train_step()
+        batch = muon_batch(source)
+        key = jax.random.PRNGKey(4)
+        source.state, *_ = step(source.state, batch, key, 1)
+        manager = CheckpointManager()
+        try:
+            path = tmp_path / "muon"
+            manager.save(source.state, path)
+            manager.checkpointer.wait_until_finished()
+            restored, missing = manager.restore(
+                path, target.template, allow_partial=False
             )
+        finally:
+            manager.close()
+        assert missing is None
+        assert_values(restored, source.state, tolerance=0)
+
+        expected, loss, _, norm = step(source.state, batch, key, 1)
+        actual, new_loss, _, new_norm = target._make_train_step()(
+            restored, muon_batch(target), key, 1
+        )
+        assert_values(
+            (actual, new_loss, new_norm),
+            (expected, loss, norm),
+            tolerance=tolerance,
+        )
 
 
 class TokenModel(TinyModel):

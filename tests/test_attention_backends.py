@@ -9,7 +9,7 @@ import pytest
 
 from theseus.base.chip import SUPPORTED_CHIPS
 from theseus.config import build, configuration, configure
-from theseus.model.attention import dwim
+from theseus.model.attention import SelfAttention, dwim
 from theseus.model.attention.backend import Builtin, BaseAttentionBackend, FA4, FlexAttention
 from theseus.model.attention.backend.base import Inputs
 from theseus.model.attention.mask import Causal, CausalWindow, Mask
@@ -119,11 +119,29 @@ def attention_log(monkeypatch):
     """Capture the first dispatch in a fresh process without relying on test order."""
     log = Mock()
     monkeypatch.setattr("theseus.model.attention.backend.base.logger", log)
-    BaseAttentionBackend.log_selection.cache_clear()
-    BaseAttentionBackend.log_fallback.cache_clear()
-    yield log
-    BaseAttentionBackend.log_selection.cache_clear()
-    BaseAttentionBackend.log_fallback.cache_clear()
+    return log
+
+
+def test_attention_initialization_is_quiet(attention_log):
+    """The dummy batch must not consume the first real dispatch messages."""
+    cfg = build(*SelfAttention.gather())
+    cfg.architecture.n_embd = 32
+    cfg.architecture.n_head = 4
+    cfg.architecture.block_size = 8
+    with configuration(cfg):
+        # FP32 forces a cuDNN fallback even on a supported GPU.
+        layer = configure(SelfAttention, backend="cudnn", attention_dtype="float32")
+        x = jnp.ones((1, 8, 32))
+        key = jax.random.key(0)
+        jax.eval_shape(layer.init, key, x)
+        variables = layer.init(key, x)
+        attention_log.info.assert_not_called()
+        attention_log.warning.assert_not_called()
+
+        layer.apply(variables, x)
+        layer.apply(variables, x)
+        attention_log.info.assert_called_once_with("ATTENTION | selected backend {}", "xla")
+        attention_log.warning.assert_called_once()
 
 
 def test_cudnn_eligibility(monkeypatch, attention_log):

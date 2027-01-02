@@ -1,5 +1,7 @@
 """Portable quadratic attention and the backend call contract."""
 
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
 from typing import Any, ClassVar, NamedTuple
@@ -14,6 +16,11 @@ from theseus.model.module import Module
 from ..mask import Mask
 from ..modifier import Modifier
 from ..modifier.base import ModifierInputs as ModifierInputs
+
+
+# Attention sets this while running its core. Standalone backends cannot
+# ask Linen whether the layer is initializing.
+attention_initializing = ContextVar("attention_initializing", default=False)
 
 
 @jax.tree_util.register_dataclass
@@ -185,19 +192,25 @@ class BaseAttentionBackend(Module):
     CHIPS: ClassVar[tuple[Chip, ...]] = ()
     DTYPES: ClassVar[tuple[type[Any], ...]] = (jnp.float32, jnp.bfloat16, jnp.float16)
 
-    # Dispatch runs during tracing, once per layer. Cache only static strings.
     @staticmethod
     @cache
+    def _log_once(write: Callable[..., None], message: str, *args: str) -> None:
+        write(message, *args)
+
+    @staticmethod
     def log_selection(backend: str) -> None:
         """Log each selected implementation once per process.
 
         Args:
             backend: Name of the implementation that will run.
         """
-        logger.info("ATTENTION | selected backend {}", backend)
+        if attention_initializing.get():
+            return
+        BaseAttentionBackend._log_once(
+            logger.info, "ATTENTION | selected backend {}", backend
+        )
 
     @staticmethod
-    @cache
     def log_fallback(
         requested: str, reason: str, fallback: str = "builtin", note: str | None = None
     ) -> None:
@@ -209,9 +222,12 @@ class BaseAttentionBackend(Module):
             fallback: Name of the replacement backend.
             note: Optional sentence explaining a consequence of the fallback.
         """
+        if attention_initializing.get():
+            return
         if note:
             reason = f"{reason}. {note}"
-        logger.warning(
+        BaseAttentionBackend._log_once(
+            logger.warning,
             "ATTENTION | falling back from {} to {} because {}",
             requested,
             fallback,

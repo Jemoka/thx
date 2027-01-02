@@ -12,6 +12,7 @@ from loguru import logger
 from theseus.config import configure, field
 from theseus.model.module import Module
 from theseus.model.utils import can_log_cache_overflow
+from .backend.base import attention_initializing
 from .core import Core
 from .mask import Mask
 from .modifier import FetchWith, Modifier
@@ -384,15 +385,21 @@ class Attention(Module):
         """
         if self.MODIFIER is not None:
             kwargs["modifier"] = self.modifier
-        y, core_payload = self.core(
-            heads,
-            backend=self.backend,
-            mask=mask,
-            padding_mask=padding_mask,
-            offset=offset,
-            payload=payload,
-            **kwargs,
-        )
+        # The dummy batch used to create parameters can select a different
+        # kernel from the batch used for training or inference.
+        token = attention_initializing.set(self.is_initializing())
+        try:
+            y, core_payload = self.core(
+                heads,
+                backend=self.backend,
+                mask=mask,
+                padding_mask=padding_mask,
+                offset=offset,
+                payload=payload,
+                **kwargs,
+            )
+        finally:
+            attention_initializing.reset(token)
         if (
             self.SUPPORTS_KV_CACHE
             and self.is_mutable_collection("cache")

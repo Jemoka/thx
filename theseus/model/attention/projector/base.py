@@ -13,6 +13,7 @@ from flax.linen.spmd import with_logical_constraint
 from theseus.config import configure, field
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.parameterization import ParameterGroup, parameterization
 from theseus.model.utils import using_chip
 
 
@@ -73,16 +74,20 @@ class QKVProjectorDense(Module):
             raise ValueError("n_head must divide n_embd")
         self.kernel = self.param(
             "kernel",
-            nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.N_EMBD.value, Axes.N_ATTN.value),
+            parameterization(
+                nn.initializers.normal(0.02),
+                axes=(Axes.N_EMBD.value, Axes.N_ATTN.value),
+                group=ParameterGroup.ATTN_QKV,
             ),
             (self.n_embd, 3 * self.n_embd),
             self._param_dtype,
         )
         self.bias = (
             self.param(
-                "bias", nn.initializers.zeros, (3 * self.n_embd,), self._param_dtype
+                "bias",
+                parameterization(nn.initializers.zeros, group=ParameterGroup.BIAS),
+                (3 * self.n_embd,),
+                self._param_dtype,
             )
             if self.use_bias
             else None
@@ -140,9 +145,13 @@ class Projector(Module):
         return nn.Dense(
             self.n_embd,
             use_bias=self.bias,
-            kernel_init=nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02 / math.sqrt(2 * self.n_layers)),
-                (Axes.N_ATTN.value, Axes.N_EMBD.value),
+            bias_init=parameterization(
+                nn.initializers.zeros, group=ParameterGroup.BIAS
+            ),
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02 / math.sqrt(2 * self.n_layers)),
+                axes=(Axes.N_ATTN.value, Axes.N_EMBD.value),
+                group=ParameterGroup.ATTN_OUT,
             ),
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,

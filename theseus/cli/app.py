@@ -14,11 +14,14 @@ from theseus.cli.configure import configure
 from theseus.cli.submit import submit
 from theseus.cli.run import run
 from theseus.cli.jobs import jobs
+from theseus.cli.mup import mup
 
 
 app = typer.Typer(name="theseus", no_args_is_help=True)
 app.add_typer(ui, name="ui")
 app.command()(configure)
+app.command()(mup)
+app.command("MuP", hidden=True)(mup)
 app.command()(submit)
 app.command()(run)
 app.command()(jobs)

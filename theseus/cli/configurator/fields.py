@@ -2,9 +2,10 @@
 
 from typing import TYPE_CHECKING, Any, cast
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 
 from theseus.base import SUPPORTED_CHIPS
+from theseus.config import field_values, set_field_value
 from theseus.execute.combobulator import Combobulation
 
 if TYPE_CHECKING:
@@ -44,18 +45,11 @@ def edit_fields(editor: "Configurator", resources: bool = False) -> None:
             ).items()
         }
     else:
-        fields = {}
-        pending = [
-            ("config", OmegaConf.to_container(editor.document.config, resolve=False))
-        ]
-        while pending:
-            prefix, value = pending.pop()
-            if isinstance(value, dict):
-                pending.extend(
-                    (f"{prefix}.{str(key)}", item) for key, item in value.items()
-                )
-            else:
-                fields[prefix] = value
+        execution = Combobulation.deserialize(editor.document)
+        fields = {
+            f"config.{name}": value
+            for name, value in field_values(execution.config, *execution.jobs).items()
+        }
     query = editor.ask("Filter fields (Enter shows all)")
     options = [
         f"{key} = {value}"
@@ -67,10 +61,9 @@ def edit_fields(editor: "Configurator", resources: bool = False) -> None:
     selected = editor.ask("Choose a field", options)
     key = selected.split(" = ", 1)[0]
     value = editor.ask("New value (YAML; use [a, b] for lists)")
-    candidate = cast(
-        DictConfig,
-        OmegaConf.merge(editor.document, OmegaConf.from_dotlist([f"{key}={value}"])),
-    )
+    candidate = editor.document.copy()
+    parsed = OmegaConf.from_dotlist([f"value={value}"])
+    set_field_value(candidate, key, dict(parsed.items_ex(resolve=False))["value"])
     if key == "execution.chips":
         candidate.execution.chips = [
             SUPPORTED_CHIPS[chip].name for chip in candidate.execution.chips

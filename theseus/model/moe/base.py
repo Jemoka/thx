@@ -41,6 +41,7 @@ from theseus.config import configure, field
 from theseus.model.axes import Axes, get_local_size_for
 from theseus.model.layers.mlp import MLP
 from theseus.model.module import Module
+from theseus.model.parameterization import ParameterGroup, parameterization
 from .ragged_vmap import Group
 from .ragged_vmap.linen import ragged_vmap
 
@@ -108,7 +109,9 @@ class MoE(Module):
             use_bias=False,
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,
-            kernel_init=nn.initializers.normal(stddev=0.02),
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02), group=ParameterGroup.ROUTER
+            ),
         )
 
     def setup(self) -> None:

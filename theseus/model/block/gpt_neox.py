@@ -5,6 +5,7 @@ import flax.linen as nn
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import field, configure
+from theseus.model.parameterization import ActivationGroup, scale_activation
 from theseus.model.module import Module
 from theseus.model.layers import LayerNorm, NeoXMLP
 from theseus.model.attention import GroupedSelfAttention
@@ -37,8 +38,14 @@ class GPTNeoXDecoderBlock(Module):
     def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
         deterministic = kwargs.get("deterministic", False)
         attn_out = self.attn(self.ln_1(x), **kwargs)
-        residual = x + self.dropout_layer(attn_out, deterministic=deterministic)
+        residual = x + scale_activation(
+            self.dropout_layer(attn_out, deterministic=deterministic),
+            ActivationGroup.RESIDUAL,
+        )
         mlp_input = x if self.use_parallel_residual else residual
         mlp_out = self.mlp(self.ln_2(mlp_input), **kwargs)
-        x = residual + self.dropout_layer(mlp_out, deterministic=deterministic)
+        x = residual + scale_activation(
+            self.dropout_layer(mlp_out, deterministic=deterministic),
+            ActivationGroup.RESIDUAL,
+        )
         return x

@@ -7,6 +7,7 @@ from typing import List, Type, Any
 from theseus.base.axis import ShardingPlan
 from theseus.config import field
 from theseus.model.module import Module
+from theseus.model.parameterization import ParameterGroup, parameterization
 
 
 class LayerNorm(Module):
@@ -24,11 +25,19 @@ class LayerNorm(Module):
 
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
-        weight = self.param(
-            "weight", nn.initializers.ones, (self.ndim,), self._param_dtype
+        weight: jax.Array = self.param(
+            "weight",
+            parameterization(nn.initializers.ones, group=ParameterGroup.NORM),
+            (self.ndim,),
+            self._param_dtype,
         )
-        bias = (
-            self.param("bias", nn.initializers.zeros, (self.ndim,), self._param_dtype)
+        bias: jax.Array | None = (
+            self.param(
+                "bias",
+                parameterization(nn.initializers.zeros, group=ParameterGroup.BIAS),
+                (self.ndim,),
+                self._param_dtype,
+            )
             if self.bias
             else None
         )

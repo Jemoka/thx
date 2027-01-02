@@ -67,6 +67,18 @@ class InspectCheckpointJob(CheckpointRunJob):
     pass
 
 
+@dataclass
+class SamplingConfig:
+    weights: dict[str, float] = field("data/weights", default_factory=dict)
+
+
+@job("tests/run/weighted")
+class WeightedJob(CheckpointRunJob):
+    @classmethod
+    def config(cls):
+        return [*super().config(), SamplingConfig]
+
+
 @pytest.fixture(autouse=True)
 def reset_restore_jobs(monkeypatch):
     CheckpointRunJob.observations.clear()
@@ -162,3 +174,59 @@ def test_retry_without_checkpoint_starts_fresh_node_and_comet(hardware):
     assert first["spec"].execution_id == second["spec"].execution_id == dispatch.nonce
     keys = [call.kwargs["experiment_key"] for call in comet_ml.start.call_args_list]
     assert len(keys) == 2 and keys[0] != keys[1]
+
+
+@pytest.mark.parametrize("operation", ["branch", "resume"])
+@pytest.mark.parametrize("weights", [{}, {"new": 0.5}])
+def test_restore_replaces_maps_declared_by_a_later_step(hardware, operation, weights):
+    seed = Combobulator().run(CheckpointRunJob)
+    with open_dict(seed.config):
+        seed.config.data = {"weights": {"old": 0.25}}
+    original = DispatchSpec(
+        name="source", project="tests", group="execute", hardware=hardware, job=seed,
+    )
+    assert new_runner(original).run()
+    checkpoint = CheckpointRunJob.observations.pop()["node"]
+
+    start = getattr(Combobulation(steps=()), operation)
+    execution = start(
+        InspectCheckpointJob, base=lambda query: query.node(checkpoint).checkpoint()
+    ).run(WeightedJob)
+    execution.config.data.weights = weights
+    dispatch = DispatchSpec(
+        name="restore", project="tests", group="execute", hardware=hardware, job=execution,
+    )
+    restored = DispatchSpec.model_validate_json(dispatch.model_dump_json())
+    assert new_runner(restored).run()
+    inspector, weighted = restored.job.jobs
+    assert inspector.observations[0]["config"]["data"]["weights"] == weights
+    assert weighted.observations[-1]["config"]["data"]["weights"] == weights
+
+
+def test_quick_checkpoint_map_edits_survive_build(tmp_path):
+    from theseus.base import ExecutionSpec
+    from theseus.quick import quick
+
+    spec = ExecutionSpec.local(str(tmp_path), name="weighted")
+    saved = build(*WeightedJob.config())
+    saved.data.weights = {"first": 0.25, "second": 0.75}
+    with configuration(saved):
+        seed = WeightedJob(spec)
+        seed()
+
+    with quick(tmp_path) as session:
+        session.find().node(seed.node).checkpoint().resume()
+        del session.config.data.weights.first
+        session.config.data.weights.second = 1.0
+        session.build()
+        assert session.config.data.weights == {"second": 1.0}
+
+
+def test_runner_rejects_unknown_override_fields(hardware):
+    from omegaconf.errors import ConfigKeyError
+    dispatch = DispatchSpec(
+        name="unknown", project="tests", group="execute", hardware=hardware,
+        job=Combobulator().run(CheckpointRunJob),
+    )
+    with pytest.raises(ConfigKeyError):
+        new_runner(dispatch, OmegaConf.create({"runner": {"vaule": 9}}))

@@ -11,6 +11,7 @@ from theseus.model.attention import Attention, SelfAttention, RopeAttention
 from theseus.model.layers.layernorm import LayerNorm
 from theseus.model.layers.mlp import MLP
 from theseus.model.module import Module
+from theseus.model.parameterization import ActivationGroup, scale_activation
 from theseus.model.utils import mean_nonpadding, state_cosine
 
 from theseus.config import configure, field
@@ -45,12 +46,16 @@ class Block(Module):
 
     #### forward ####
 
+    def residual(self, x: jax.Array, branch: jax.Array) -> jax.Array:
+        """Add the scaled branch output to the residual stream."""
+        return x + scale_activation(branch, ActivationGroup.RESIDUAL)
+
     def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
-        x_attn = x + self.attn(self.ln_1(x), **kwargs)
-        x_out = x_attn + self.mlp(self.ln_2(x_attn), **kwargs)
+        x_attn = self.residual(x, self.attn(self.ln_1(x), **kwargs))
+        x_out = self.residual(x_attn, self.mlp(self.ln_2(x_attn), **kwargs))
         if self.instrument_components:
             self.measure(x, x_attn, x_out, kwargs)
-        return cast(jax.Array, x_out)
+        return x_out
 
     #### instrumentation ####
 

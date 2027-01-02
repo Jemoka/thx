@@ -5,6 +5,7 @@ from typing import List, Type, Any, Optional
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import field
+from theseus.model.parameterization import ParameterGroup, parameterization
 from theseus.model.module import Module
 
 
@@ -81,7 +82,12 @@ class RMSNorm(Module):
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
         init = nn.initializers.zeros if self.centered else nn.initializers.ones
-        weight = self.param("weight", init, (self.ndim,), self._param_dtype)
+        weight: jax.Array = self.param(
+            "weight",
+            parameterization(init, group=ParameterGroup.NORM),
+            (self.ndim,),
+            self._param_dtype,
+        )
         x_norm = rms(x.astype(jnp.float32), self.eps)
         scale = (
             (1.0 + weight.astype(jnp.float32))
@@ -111,8 +117,11 @@ class RMSNormGated(Module):
 
     @nn.compact
     def __call__(self, x: jax.Array, gate: Optional[jax.Array] = None) -> jax.Array:
-        weight = self.param(
-            "weight", nn.initializers.ones, (self.ndim,), self._param_dtype
+        weight: jax.Array = self.param(
+            "weight",
+            parameterization(nn.initializers.ones, group=ParameterGroup.NORM),
+            (self.ndim,),
+            self._param_dtype,
         )
         out_dtype = x.dtype
         x_norm = rms(x.astype(jnp.float32), self.eps)

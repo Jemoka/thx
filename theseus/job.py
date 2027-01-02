@@ -60,7 +60,7 @@ from typing import (
 
 import numpy as np
 from loguru import logger
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 import jax
 from jax.experimental import multihost_utils
@@ -68,7 +68,7 @@ from jax.experimental import multihost_utils
 from theseus.store import ObjectStore, RecordStore, ValueRow
 from theseus.checkpoint import CheckpointManager
 from theseus.base import _BaseJob, ExecutionSpec, Node, PyTree, JobSpec, ShardingPolicy
-from theseus.config import current_config, configure, configuration, field
+from theseus.config import current_config, configure, configuration, field, merge_config
 
 if TYPE_CHECKING:
     from comet_ml import CometExperiment
@@ -593,7 +593,22 @@ class RestoreableJob(CheckpointedJob[C], Generic[C]):
         runtime_cfg: Any | None = None,
         resume: bool = False,
     ) -> tuple[Self, Any]:
-        """Return the concrete job and configuration recorded for a node."""
+        """Build the saved job with optional configuration overrides."""
+        job_cls, cfg = cls.restore_for(
+            node, spec, restore_identity=resume or runtime_cfg is None
+        )
+        if runtime_cfg is not None:
+            cfg = merge_config(cfg, OmegaConf.create(runtime_cfg), job_cls)
+        with configuration(cfg):
+            job = job_cls(spec, base=node)
+        job._resume_required = resume
+        return job, cfg
+
+    @classmethod
+    def restore_for(
+        cls, node: Node, spec: ExecutionSpec, *, restore_identity: bool
+    ) -> tuple[type[Self], DictConfig]:
+        """Load the job class and config, optionally restoring the saved run identity."""
         store = ObjectStore(spec.hardware)
         try:
             state = store.query().get(node, raw=True)
@@ -608,7 +623,7 @@ class RestoreableJob(CheckpointedJob[C], Generic[C]):
 
         # save() writes only JobSpec.model_fields to job.json, so restoring these
         # values preserves the caller's ExecutionSpec hardware and topology.
-        if resume or runtime_cfg is None:
+        if restore_identity:
             job_json = blob / "job.json"
             if job_json.exists():
                 with open(job_json, "r") as df:
@@ -618,8 +633,6 @@ class RestoreableJob(CheckpointedJob[C], Generic[C]):
                 logger.debug("CHECKPOINT | restored job spec from checkpoint")
 
         cfg = OmegaConf.load(blob / "config.yaml")
-        if runtime_cfg is not None:
-            cfg = OmegaConf.merge(cfg, runtime_cfg)
 
         from theseus.registry import JOBS
 
@@ -631,7 +644,7 @@ class RestoreableJob(CheckpointedJob[C], Generic[C]):
                 "before calling from_node(), or supply a job class explicitly "
                 "when building the execution."
             )
-        elif not issubclass(job_cls, cls):
+        if not issubclass(job_cls, cls):
             logger.warning(
                 "Configured job type {!r} is not a subclass of {}, defaulting to {}",
                 job_key,
@@ -640,10 +653,7 @@ class RestoreableJob(CheckpointedJob[C], Generic[C]):
             )
             job_cls = cls
 
-        with configuration(cfg):
-            job: Self = job_cls(spec, base=node)
-        job._resume_required = resume
-        return job, cfg
+        return job_cls, cast(DictConfig, cfg)
 
     def save(
         self,

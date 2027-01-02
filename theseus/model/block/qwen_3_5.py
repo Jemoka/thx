@@ -6,6 +6,7 @@ import jax
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import configure
+from theseus.model.parameterization import ActivationGroup, scale_activation
 from theseus.model.attention import Attention, GatedDeltaNet, Qwen35Attention
 from theseus.model.layers import QwenMLP, RMSNorm
 from theseus.model.moe.shared import SharedGatedMoE
@@ -39,8 +40,12 @@ class Qwen3_5DecoderBlock(Module):
         return cast(Module, configure(QwenMLP))
 
     def __call__(self, x: jax.Array, **kwargs: Any) -> jax.Array:
-        x = x + self.attn(self.rms_1(x), **kwargs)
-        x = x + self.mlp(self.rms_2(x), **kwargs)
+        x = x + scale_activation(
+            self.attn(self.rms_1(x), **kwargs), ActivationGroup.RESIDUAL
+        )
+        x = x + scale_activation(
+            self.mlp(self.rms_2(x), **kwargs), ActivationGroup.RESIDUAL
+        )
         return x
 
 

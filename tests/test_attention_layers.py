@@ -10,6 +10,7 @@ from theseus.model import attention
 from theseus.model.attention.backend import BaseAttentionBackend
 from theseus.model.attention.backend.base import Inputs
 from theseus.model.models.bert import Bert
+from theseus.model.parameterization import ParametrizationConfig
 
 
 @pytest.fixture(autouse=True)
@@ -19,9 +20,9 @@ def full_precision_reference():
         yield
 
 
-def tiny_config(layer, dtype="float32"):
+def tiny_config(layer, dtype="float32", *, components=()):
     """Build a small model through the same component discovery used by training."""
-    cfg = build(*layer.gather())
+    cfg = build(*layer.gather(), *components)
     arch = cfg.architecture
     arch.n_embd = 32
     arch.n_head = 4
@@ -207,6 +208,24 @@ def test_grouped_window_configuration():
         mask = attention_layer.build_mask(q, q)
         assert type(mask) is CausalWindow and mask.window == 3
         assert type(attention_layer.build_mask(q, q, sliding=False)) is Causal
+
+
+def test_zero_query_scale_averages_the_visible_values_after_head_norm():
+    cfg = tiny_config(attention.GroupedSelfAttention, components=(ParametrizationConfig,))
+    cfg.architecture.qk_head_norm = True
+    cfg.architecture.use_sliding_window = False
+    cfg.optimization.parameterization.activation_scale.query = 0.0
+    x = jax.random.normal(jax.random.key(0), (1, 5, 32))
+    with configuration(cfg):
+        layer = configure(attention.GroupedSelfAttention, backend="reference")
+        variables = layer.init(jax.random.key(1), x)
+        y = layer.apply(variables, x)
+        params = variables["params"]
+        v = x @ params["v_proj"]["kernel"].value
+        mean = jnp.cumsum(v, axis=1) / jnp.arange(1, 6)[None, :, None]
+        heads = jnp.repeat(mean.reshape(1, 5, 2, 16), 2, axis=2)
+        expected = heads.reshape(1, 5, 64) @ params["o_proj"]["kernel"].value
+    np.testing.assert_allclose(y, expected, atol=1e-7, rtol=1e-5)
 
 
 def test_packed_checkpoint_without_head_count():

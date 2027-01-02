@@ -2,12 +2,13 @@ import math
 import jax
 import flax.linen as nn
 import jax.numpy as jnp
-from typing import List, Type, Any, Optional, Tuple
+from typing import List, Type, Any
 
 from theseus.base.axis import ShardingPlan
 from theseus.config import field
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.parameterization import ParameterGroup, parameterization
 
 
 class MLP(Module):
@@ -16,7 +17,6 @@ class MLP(Module):
     dropout: float = field("architecture/dropout", default=0.0)
     intermediate_size: int = field("architecture/intermediate_size", default=-1)
     bias: bool = field("architecture/bias", default=True)
-    layer_scaling: bool = True
 
     @classmethod
     def components(cls) -> List[Type[Any]]:
@@ -33,38 +33,31 @@ class MLP(Module):
     def flops(self, seq: int) -> float:
         return float(12 * seq * self.n_embd * self._intermediate_features)
 
-    def _make_dense(
-        self,
-        features: int,
-        sharding_axes: Tuple[Optional[str], Optional[str]],
-        stddev: float,
-    ) -> nn.Dense:
-        return nn.Dense(
-            features,
+    def setup(self) -> None:
+        bias_init = parameterization(nn.initializers.zeros, group=ParameterGroup.BIAS)
+        self.c_fc = nn.Dense(
+            self._intermediate_features,
             use_bias=self.bias,
-            kernel_init=nn.with_logical_partitioning(
-                jax.nn.initializers.normal(stddev=stddev),
-                sharding_axes,
+            bias_init=bias_init,
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02),
+                axes=(Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
+                group=ParameterGroup.MLP_UP,
             ),
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,
         )
-
-    def setup(self) -> None:
-        init_std = 0.02
-        if self.layer_scaling:
-            proj_std = 0.02 / math.sqrt(2 * self.n_layers)
-        else:
-            proj_std = 0.02
-        self.c_fc = self._make_dense(
-            self._intermediate_features,
-            (Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
-            init_std,
-        )
-        self.c_proj = self._make_dense(
+        self.c_proj = nn.Dense(
             self.n_embd,
-            (Axes.N_EMBD_FF.value, Axes.N_EMBD.value),
-            proj_std,
+            use_bias=self.bias,
+            bias_init=bias_init,
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02 / math.sqrt(2 * self.n_layers)),
+                axes=(Axes.N_EMBD_FF.value, Axes.N_EMBD.value),
+                group=ParameterGroup.MLP_DOWN,
+            ),
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
         )
 
     @nn.compact
@@ -93,22 +86,39 @@ class QwenMLP(MLP):
         return float(18 * seq * self.n_embd * self._intermediate_features)
 
     def setup(self) -> None:
-        init_std = 0.02
-        proj_std = 0.02 / math.sqrt(2 * self.n_layers)
-        self.gate = self._make_dense(
-            self._intermediate_features,
-            (Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
-            init_std,
+        bias_init = parameterization(nn.initializers.zeros, group=ParameterGroup.BIAS)
+        up_init = parameterization(
+            nn.initializers.normal(0.02),
+            group=ParameterGroup.MLP_UP,
+            axes=(Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
         )
-        self.up = self._make_dense(
+        self.gate = nn.Dense(
             self._intermediate_features,
-            (Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
-            init_std,
+            use_bias=self.bias,
+            bias_init=bias_init,
+            kernel_init=up_init,
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
         )
-        self.down = self._make_dense(
+        self.up = nn.Dense(
+            self._intermediate_features,
+            use_bias=self.bias,
+            bias_init=bias_init,
+            kernel_init=up_init,
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
+        )
+        self.down = nn.Dense(
             self.n_embd,
-            (Axes.N_EMBD_FF.value, Axes.N_EMBD.value),
-            proj_std,
+            use_bias=self.bias,
+            bias_init=bias_init,
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02 / math.sqrt(2 * self.n_layers)),
+                group=ParameterGroup.MLP_DOWN,
+                axes=(Axes.N_EMBD_FF.value, Axes.N_EMBD.value),
+            ),
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
         )
 
     @nn.compact
@@ -132,17 +142,30 @@ class NeoXMLP(MLP):
     bias: bool = field("architecture/bias", default=True)
 
     def setup(self) -> None:
-        init_std = 0.02
-        proj_std = 0.02 / math.sqrt(2 * self.n_layers)
-        self.dense_h_to_4h = self._make_dense(
+        bias_init = parameterization(nn.initializers.zeros, group=ParameterGroup.BIAS)
+        self.dense_h_to_4h = nn.Dense(
             self._intermediate_features,
-            (Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
-            init_std,
+            use_bias=self.bias,
+            bias_init=bias_init,
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.MLP_UP,
+                axes=(Axes.N_EMBD.value, Axes.N_EMBD_FF.value),
+            ),
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
         )
-        self.dense_4h_to_h = self._make_dense(
+        self.dense_4h_to_h = nn.Dense(
             self.n_embd,
-            (Axes.N_EMBD_FF.value, Axes.N_EMBD.value),
-            proj_std,
+            use_bias=self.bias,
+            bias_init=bias_init,
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02 / math.sqrt(2 * self.n_layers)),
+                group=ParameterGroup.MLP_DOWN,
+                axes=(Axes.N_EMBD_FF.value, Axes.N_EMBD.value),
+            ),
+            param_dtype=self._param_dtype,
+            dtype=self._activation_dtype,
         )
 
     @nn.compact

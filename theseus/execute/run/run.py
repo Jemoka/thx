@@ -5,14 +5,14 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence, cast
+from typing import Any, Sequence
 
 import jax
 from loguru import logger
 from omegaconf import DictConfig, OmegaConf
 
 from theseus.base import ExecutionSpec, Node, Topology
-from theseus.config import configuration
+from theseus.config import configuration, merge_config
 from theseus.execute.combobulator import Step
 from theseus.execute.dispatch import DispatchSpec
 from theseus.execute.run.lineage import Lineage
@@ -33,16 +33,10 @@ class Runner:
         cls,
         dispatch: DispatchSpec,
         spec: ExecutionSpec,
-        overrides: DictConfig | None = None,
+        overrides: DictConfig | list[str] | None = None,
     ) -> "Runner":
         """Apply config overrides and prepare a dispatch runner."""
-        config = cast(
-            DictConfig,
-            OmegaConf.merge(
-                dispatch.job.config,
-                overrides if overrides is not None else {},
-            ),
-        )
+        config = dispatch.job.config_with_overrides(overrides)
         OmegaConf.set_struct(config, True)
         missing = OmegaConf.missing_keys(config)
         if missing:
@@ -106,13 +100,14 @@ class Runner:
         job: BasicJob[Any] | None = None
         try:
             cfg = self.config
-            if base is not None and issubclass(step.job, RestoreableJob):
-                job, cfg = step.job.from_node(
-                    base, spec, runtime_cfg=self.config, resume=resume
+            job_cls = step.job
+            if base is not None and issubclass(job_cls, RestoreableJob):
+                job_cls, saved = job_cls.restore_for(
+                    base, spec, restore_identity=resume
                 )
+                cfg = merge_config(saved, self.config, job_cls, *self.dispatch.job.jobs)
             with configuration(cfg):
-                if job is None:
-                    job = step.job(spec, base=base)
+                job = job_cls(spec, base=base)
                 job(resume=resume)
         except BaseException:
             if job is not None:
@@ -131,7 +126,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     malformed = [override for override in arguments.overrides if "=" not in override]
     if malformed:
         raise ValueError(f"Overrides must use field=value syntax: {malformed}")
-    overrides = OmegaConf.from_dotlist(arguments.overrides)
+    overrides = arguments.overrides
 
     logger.remove()
     logger.add(

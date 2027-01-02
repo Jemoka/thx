@@ -8,7 +8,8 @@ from collections import defaultdict, deque
 
 from flax.linen import Module as nn
 
-from omegaconf import OmegaConf, DictConfig, ListConfig
+from omegaconf import OmegaConf, DictConfig, ListConfig, read_write
+from omegaconf.errors import MissingMandatoryValue
 
 T = TypeVar("T")
 _current_config: ContextVar[DictConfig | ListConfig | None] = ContextVar(
@@ -41,6 +42,20 @@ def dedupe(seq: Any) -> Any:
     return out
 
 
+def component_schemas(*classes: Any) -> list[type[Any]]:
+    """Include nested dataclasses once in declaration order."""
+    pending = deque(classes)
+    schemas: list[type[Any]] = []
+    while pending:
+        item = pending.popleft()
+        schema = item if isinstance(item, type) else type(item)
+        if schema in schemas:
+            continue
+        schemas.append(schema)
+        pending.extend(fld.type for fld in fields(schema) if is_dataclass(fld.type))
+    return schemas
+
+
 def generate_canonical_config(
     *classes: Any,
 ) -> Tuple[Dict[Any, Any], Dict[Any, Any]]:
@@ -53,15 +68,7 @@ def generate_canonical_config(
         Tuple[Dict[str, Any], Dict[str, Any]]: canonical field types and default values
     """
 
-    pending = deque(classes)
-    schemas: list[type[Any]] = []
-    while pending:
-        item = pending.popleft()
-        schema = item if isinstance(item, type) else type(item)
-        if schema in schemas:
-            continue
-        schemas.append(schema)
-        pending.extend(fld.type for fld in fields(schema) if is_dataclass(fld.type))
+    schemas = component_schemas(*classes)
 
     all_fields = [
         (j.metadata.get("th_config_field"), j.type)
@@ -152,6 +159,74 @@ def build_default_config(types: Dict[str, Any], defaults: Dict[str, Any]) -> Dic
             flat_out[k] = MISSING_VALUE
     cfg = OmegaConf.create(nest_slash_keys(flat_out))
     OmegaConf.set_struct(cfg, True)
+    for key, default in flat_out.items():
+        if isinstance(default, dict):
+            OmegaConf.set_struct(OmegaConf.select(cfg, key.replace("/", ".")), False)
+    return cfg
+
+
+def job_components(*jobs: Any) -> list[type[Any]]:
+    """Collect the component schemas each job needs to build its configuration."""
+    components: list[type[Any]] = []
+    for job in jobs:
+        declared = job.config()
+        components.extend(
+            declared if isinstance(declared, (list, tuple)) else [declared]
+        )
+    return components
+
+
+def field_values(config: DictConfig, *jobs: Any) -> dict[str, Any]:
+    """Return declared fields as dotted paths and their unresolved values.
+
+    A field declared as `data/weights` gives one entry such as
+    `{"data.weights": {"fineweb": 0.5}}`. The dictionary stays intact.
+    """
+    data = OmegaConf.to_container(config, resolve=False)
+    result = {}
+    for schema in component_schemas(*job_components(*jobs)):
+        for fld in fields(schema):
+            key = fld.metadata.get("th_config_field")
+            if key is None or is_dataclass(fld.type):
+                continue
+            value = data
+            for part in key.split("/"):
+                if not isinstance(value, dict) or part not in value:
+                    break
+                value = value[part]
+            else:
+                result[key.replace("/", ".")] = value
+    return result
+
+
+def set_field_value(config: DictConfig, key: str, value: Any) -> None:
+    """Replace a field in place, keeping its dictionary keys editable.
+
+    For example, set_field_value(cfg, "data.weights", {}) clears the weights
+    while still allowing cfg.data.weights.train = 1.0.
+    """
+    OmegaConf.update(config, key, value, merge=False)
+    if isinstance(value, (dict, DictConfig)):
+        OmegaConf.set_struct(OmegaConf.select(config, key), False)
+
+
+def merge_config(base: DictConfig, updates: DictConfig, *jobs: Any) -> DictConfig:
+    """Merge config sections and replace dictionary fields in full.
+
+    Args:
+        base: Starting configuration.
+        updates: Values to apply. For example, `data.weights: {}` clears
+            all saved weights while keeping the other data settings.
+        *jobs: Job classes that declare which paths hold complete fields.
+
+    Returns:
+        A new configuration with the requested values.
+    """
+    cfg = base.copy()
+    for key, value in field_values(updates, *jobs).items():
+        if isinstance(value, dict):
+            set_field_value(cfg, key, value)
+    cfg.merge_with(updates)
     return cfg
 
 
@@ -183,33 +258,39 @@ def hydrate(cls: Any, config: DictConfig | ListConfig, **overrides: Any) -> Any:
         DataclassInstance: Instantiated dataclass with values from config.
     """
 
-    flat_config: Dict[str, Any] = {}
-    config_obj = OmegaConf.to_container(config, resolve=True)
-
-    if isinstance(config_obj, dict):
-        stack: List[Tuple[List[str], Any]] = [([], config_obj)]
-        while stack:
-            prefix, value = stack.pop()
-            # A field may own a mapping as a value, not just scalar leaves.
-            if prefix:
-                flat_config["/".join(prefix)] = value
-            if isinstance(value, dict):
-                for key, nested in value.items():
-                    stack.append((prefix + [str(key)], nested))
-
+    is_module = issubclass(cls, nn)
     init_kwargs: Dict[str, Any] = {}
     for fld in fields(cls):
-        key = fld.metadata.get("th_config_field")
+        if fld.name in overrides:
+            continue
         if is_dataclass(fld.type):
             init_kwargs[fld.name] = hydrate(fld.type, config)
-        if key is not None and key in flat_config:
-            init_kwargs[fld.name] = flat_config[key]
-
+        key = fld.metadata.get("th_config_field")
+        if key is None:
+            continue
+        try:
+            value = OmegaConf.select(
+                config,
+                key.replace("/", "."),
+                default=dataclasses.MISSING,
+                throw_on_missing=is_module,
+            )
+        except MissingMandatoryValue:
+            # Partial Flax configs must keep unresolved fields distinct from defaults.
+            value = MISSING_VALUE
+        if value is not dataclasses.MISSING:
+            init_kwargs[fld.name] = (
+                OmegaConf.to_container(value, resolve=True)
+                if isinstance(value, (DictConfig, ListConfig))
+                else value
+            )
     init_kwargs.update(overrides)
 
-    if not issubclass(cls, nn):
-        init_config = OmegaConf.create(init_kwargs)
-        init_kwargs_typed = OmegaConf.merge(OmegaConf.structured(cls), init_config)
+    if not is_module:
+        init_kwargs_typed = OmegaConf.structured(cls)
+        with read_write(init_kwargs_typed):
+            for name, value in init_kwargs.items():
+                init_kwargs_typed[name] = value
 
         return OmegaConf.to_object(init_kwargs_typed)
     else:
@@ -221,7 +302,7 @@ def configuration(config: DictConfig | ListConfig) -> Generator[None, None, None
     """Context manager that sets the current config for configure() calls.
 
     Usage:
-        with Configurate(config):
+        with configuration(config):
             model = configure(ModelConfig)
     """
     token = _current_config.set(config)
@@ -232,16 +313,14 @@ def configuration(config: DictConfig | ListConfig) -> Generator[None, None, None
 
 
 def configure(cls: Any, **overrides: Any) -> Any:
-    """Hydrates a dataclass from the current Configurate context.
-
-    Must be called within a Configurate context manager.
+    """Build a component from the active configuration.
 
     Args:
-        cls: Dataclass type to instantiate.
-        **overrides: Per-instance overrides applied after config-derived values.
+        cls: Dataclass to instantiate.
+        **overrides: Constructor arguments for this instance.
 
     Returns:
-        Instantiated dataclass with values from the current config.
+        The configured instance. The shared configuration stays unchanged.
     """
     config = _current_config.get()
     if config is None:
@@ -250,7 +329,7 @@ def configure(cls: Any, **overrides: Any) -> Any:
 
 
 def current_config() -> DictConfig | ListConfig | None:
-    """Returns the current configuration in the Configurate context.
+    """Return the active configuration, if any.
 
     Returns:
         OmegaConf | None: Current configuration or None if not in context.

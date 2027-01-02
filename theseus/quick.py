@@ -58,8 +58,9 @@ Selection and lifecycle:
     match (highest seq). Use latest() for the most recently written checkpoint,
     or sort(...) to override the order. branch()/resume()
     merge saved configuration into q.config, overriding overlaps while keeping
-    extra keys. Missing saved config raises
-    immediately, leaving the previous selection/config intact. Select before
+    extra keys. Selecting a different checkpoint resets inherited fields
+    to the explicit job's defaults before loading the new values. A missing
+    saved config leaves the previous selection intact. Select before
     create(), and make config edits AFTER selection, before job construction.
 
     build(job, name) preserves base/resume selection and existing config values,
@@ -105,7 +106,13 @@ from typing import Any, Generator, TYPE_CHECKING, cast
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from theseus.base import ExecutionSpec, Node, ShardingPolicy
-from theseus.config import build, _current_config
+from theseus.config import (
+    build,
+    _current_config,
+    merge_config,
+    job_components,
+    field_values,
+)
 from theseus.execute.combobulator import Combobulation, Step
 from theseus.job import RestoreableJob
 from theseus.registry import JOBS
@@ -136,6 +143,8 @@ class QuickJob:
         self.base: Node | None = None
         self._resume = False
         self._sharding = ShardingPolicy()
+        self._checkpoint_job: type[Any] | None = None
+        self._checkpoint_config: DictConfig | None = None
 
     #### session lifecycle ####
 
@@ -185,10 +194,12 @@ class QuickJob:
                 shard=self._sharding,
                 metadata=self._metadata_cnx,
             )
-            runtime_cfg = OmegaConf.merge(
-                OmegaConf.to_container(self.config, resolve=False),
-                config if config is not None else {},
+            runtime_cfg = OmegaConf.create(
+                OmegaConf.to_container(self.config, resolve=False)
             )
+            if config is not None:
+                selected = (self._checkpoint_job,) if self._checkpoint_job else ()
+                runtime_cfg = merge_config(runtime_cfg, config, *selected)
             instance: RestoreableJob[Any]
             self._store.close()
             instance, cfg = RestoreableJob.from_node(
@@ -221,24 +232,12 @@ class QuickJob:
             return self
 
         # Validate the replacement before closing a working session.
-        components = job_cls.config()
-        cfg = cast(
-            "DictConfig",
-            build(
-                *(components if isinstance(components, (list, tuple)) else [components])
-            ),
-        )
-        with open_dict(cfg):
-            cfg = cast(
-                "DictConfig",
-                OmegaConf.merge(
-                    cfg,
-                    OmegaConf.to_container(self._config, resolve=False)
-                    if self._config is not None
-                    else {},
-                    config if config is not None else {},
-                ),
-            )
+        cfg = build(*job_components(job_cls))
+        selected = (self._checkpoint_job,) if self._checkpoint_job else ()
+        for source in (self._config, config):
+            if source is not None:
+                with open_dict(cfg):
+                    cfg = merge_config(cfg, source, job_cls, *selected)
         OmegaConf.set_struct(cfg, True)
 
         self._replace_config(cfg)
@@ -257,6 +256,46 @@ class QuickJob:
                 "Call build(job, name) or select a checkpoint before accessing configuration."
             )
         return self._config
+
+    def _selection_config(self) -> DictConfig:
+        """Keep session settings that the previous checkpoint did not supply."""
+        if self._checkpoint_config is None:
+            return (
+                self.config.copy() if self._config is not None else OmegaConf.create({})
+            )
+        if self._build_args is None:
+            return OmegaConf.create({})
+
+        jobs = (
+            (self._job_cls, self._checkpoint_job)
+            if self._checkpoint_job
+            else (self._job_cls,)
+        )
+        fields = field_values(self._checkpoint_config, *jobs)
+
+        def local_values(
+            current: DictConfig, saved: DictConfig, prefix: str = ""
+        ) -> dict[Any, Any]:
+            # A dictionary field belongs to one checkpoint. A section can also
+            # contain session settings alongside the saved fields.
+            local = dict(current.items_ex(resolve=False))
+            for key, old in saved.items_ex(resolve=False):
+                path = f"{prefix}{key}"
+                value = local.pop(key, None)
+                if (
+                    path not in fields
+                    and isinstance(old, DictConfig)
+                    and isinstance(value, DictConfig)
+                ):
+                    children = local_values(value, old, f"{path}.")
+                    if children:
+                        local[key] = children
+            return local
+
+        defaults = build(*job_components(self._job_cls))
+        local = OmegaConf.create(local_values(self.config, self._checkpoint_config))
+        with open_dict(defaults):
+            return merge_config(defaults, local, *jobs)
 
     def _replace_config(self, cfg: DictConfig) -> None:
         """Release the previous instance and install config without resetting selection."""
@@ -282,6 +321,8 @@ class QuickJob:
             self._instance = None
             self.base = None
             self._resume = False
+            self._checkpoint_job = None
+            self._checkpoint_config = None
             self._sharding = ShardingPolicy()
             self._store.close()
 
@@ -411,27 +452,34 @@ class QuickQuery(QueryBuilder):
         if not nodes:
             raise LookupError("No nodes matched the quick job query.")
         node = nodes[-1]
-        values = self.store.query().local().node(node).select(keys=["blob"])
+        values = (
+            self.store.query()
+            .local()
+            .node(node)
+            .select(raw=True, keys=["blob", "_x_job"])
+        )
         blob = values[0].get("blob") if values else None
         if not isinstance(blob, Path) or not (blob / "config.yaml").is_file():
             raise ValueError(f"No saved configuration for node={node.serialize()}")
         cfg = OmegaConf.load(blob / "config.yaml")
         if not isinstance(cfg, DictConfig):
             raise ValueError("Checkpoint configuration must be a mapping")
-        if self.quick_job._config is not None:
-            cfg = cast(
-                DictConfig,
-                OmegaConf.merge(
-                    OmegaConf.to_container(self.quick_job._config, resolve=False), cfg
-                ),
-            )
-        OmegaConf.set_struct(cfg, True)
-
-        # Validate the checkpoint before replacing the active configuration.
-        self.quick_job._replace_config(cfg)
-        self.quick_job.base = node
-        self.quick_job._resume = resume
-        return self.quick_job
+        key = values[0].get("_x_job")
+        job = JOBS.get(key) if isinstance(key, str) else None
+        session = self.quick_job
+        prior = session._selection_config()
+        owners = [job] if job else []
+        if session._build_args is not None:
+            owners.append(session._job_cls)
+        with open_dict(prior):
+            merged = merge_config(prior, cfg, *owners)
+        OmegaConf.set_struct(merged, True)
+        session._replace_config(merged)
+        session._checkpoint_job = job
+        session._checkpoint_config = cfg
+        session.base = node
+        session._resume = resume
+        return session
 
 
 @contextmanager

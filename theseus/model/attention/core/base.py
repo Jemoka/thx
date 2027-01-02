@@ -35,6 +35,7 @@ from jax.sharding import AbstractMesh, PartitionSpec as P
 
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.parameterization import ActivationGroup, scale_activation
 from ..backend import (
     BaseAttentionBackend,
     Builtin,
@@ -118,7 +119,7 @@ class Core(Module):
         """
         heads = self.preprocess_qkv(heads, **kwargs)
         inputs = Inputs.new(
-            heads.q,
+            scale_activation(heads.q, ActivationGroup.QUERY),
             heads.k,
             heads.v,
             mask=mask,

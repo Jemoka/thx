@@ -6,6 +6,7 @@ import flax.linen as nn
 import jax
 
 from theseus.config import configure, field
+from theseus.model.parameterization import ParameterGroup, parameterization
 from theseus.model.axes import Axes
 from theseus.model.layers.rmsnorm import RMSNorm
 from theseus.model.layers.rope import RotaryPosEncoding
@@ -82,9 +83,13 @@ class GroupedProjector(Projector):
         return nn.Dense(
             width,
             use_bias=self.bias,
-            kernel_init=nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.N_EMBD.value, Axes.N_ATTN.value),
+            bias_init=parameterization(
+                nn.initializers.zeros, group=ParameterGroup.BIAS
+            ),
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.ATTN_QKV,
+                axes=(Axes.N_EMBD.value, Axes.N_ATTN.value),
             ),
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,

@@ -11,27 +11,24 @@ an input projection, GELU, an output projection, and dropout, preserving
 
 ```python
 from theseus.model.layers.mlp import MLP
-
-class UnscaledMLP(MLP):
-    layer_scaling: bool = False
 ```
 
-This keeps the computation but disables depth scaling of the output projection's
-initializer. To change the activation or add a gate, override `__call__()` and,
-when adding parameters, `setup()`.
+To change the activation, override `__call__()`. To add a gate or change how
+the projections are constructed, declare the `nn.Dense` layers in `setup()`.
+You can [change the initialization scales](#change-projection-initialization)
+in the training configuration.
 
 | Override | Use it for |
 |---|---|
 | [`setup()`](#add-a-child-layer) | Construct projections; base names them `c_fc` and `c_proj` |
 | [`__call__(x, deterministic=False)`](#change-the-activation) | Change the feed-forward computation; preserve feature width |
 | [`_intermediate_features`](#change-hidden-width) | Change hidden width; base uses configured `intermediate_size` or `4 * n_embd` |
-| [`_make_dense(features, sharding_axes, stddev)`](#change-projection-initialization) | Change how projections are constructed |
 | [`components()`](#add-a-child-layer) | Declare additional configurable children |
 | [`flops(seq)`](#count-projection-work) | Update the estimate when changing projection count or width |
 
-`_make_dense()` supplies the configured dtypes, bias, initialization, and logical
-parameter axes. Reuse it when those conventions still apply. Preserve dropout's
-`deterministic` control in a custom forward method.
+When constructing projections, pass the configured dtypes and bias setting to
+`nn.Dense` and specify the logical axes on each kernel initializer. Preserve
+dropout's `deterministic` control in a custom forward method.
 
 Return the configured layer from [`Block.setup_mlp()`](block.md#replace-a-child)
 and include its class in the block's `components()`.
@@ -66,13 +63,20 @@ class DoubleWidthMLP(MLP):
 
 ## Change projection initialization
 
-Halve both projection initializers while preserving dtype and sharding conventions.
+The base MLP assigns its kernels to the `mlp_up` and `mlp_down` groups.
+To halve the standard deviation of each projection, set both multipliers to 0.5.
 
-```python
-class SmallInitMLP(MLP):
-    def _make_dense(self, features, sharding_axes, stddev):
-        return super()._make_dense(features, sharding_axes, stddev * 0.5)
+```yaml
+optimization:
+  parameterization:
+    initialization_multipliers:
+      mlp_up: 0.5
+      mlp_down: 0.5
 ```
+
+The down projection still computes its base standard deviation from the model
+depth. The multiplier scales that result. For an example of two projections
+in one group, see the gate and up projections in `QwenMLP.setup()`.
 
 ## Add a child layer
 

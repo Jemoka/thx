@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from theseus.config import field
+from theseus.model.parameterization import ParameterGroup, parameterization
 from theseus.model.axes import Axes
 from .base import Projector
 from .gated import GatedProjections
@@ -70,27 +71,46 @@ class GatedDeltaProjector(Projector):
             param_dtype=self._param_dtype,
             dtype=self._activation_dtype,
         )
-        normal = nn.initializers.normal(stddev=0.02)
+        gate_init = parameterization(
+            nn.initializers.normal(0.02), group=ParameterGroup.LINEAR_ATTN_IN
+        )
         axes = (Axes.N_EMBD.value, Axes.N_ATTN.value)
-        inputs = nn.with_logical_partitioning(normal, axes)
+        inputs = parameterization(
+            nn.initializers.normal(0.02), group=ParameterGroup.LINEAR_ATTN_IN, axes=axes
+        )
         self.in_proj_qkv = dense(self._packed_width, kernel_init=inputs)
         self.in_proj_z = dense(self.n_head * self.value_dim, kernel_init=inputs)
-        self.in_proj_b = dense(self.n_head, kernel_init=normal)
-        self.in_proj_a = dense(self.n_head, kernel_init=normal)
+        self.in_proj_b = dense(self.n_head, kernel_init=gate_init)
+        self.in_proj_a = dense(self.n_head, kernel_init=gate_init)
         self.out_proj = dense(
-            self.n_embd, kernel_init=nn.with_logical_partitioning(normal, axes[::-1])
+            self.n_embd,
+            kernel_init=parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.LINEAR_ATTN_OUT,
+                axes=axes[::-1],
+            ),
         )
         self.conv_weight = self.param(
             "conv_weight",
-            nn.with_logical_partitioning(normal, (Axes.N_ATTN.value, None)),
+            parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.CONV,
+                axes=(Axes.N_ATTN.value, None),
+            ),
             (self._packed_width, self.kernel_size),
             self._param_dtype,
         )
         self.dt_bias = self.param(
-            "dt_bias", nn.initializers.ones, (self.n_head,), self._param_dtype
+            "dt_bias",
+            parameterization(nn.initializers.ones, group=ParameterGroup.DELTA_DT_BIAS),
+            (self.n_head,),
+            self._param_dtype,
         )
         self.A_log = self.param(
-            "A_log", nn.initializers.zeros, (self.n_head,), self._param_dtype
+            "A_log",
+            parameterization(nn.initializers.zeros, group=ParameterGroup.DELTA_A_LOG),
+            (self.n_head,),
+            self._param_dtype,
         )
 
     def input(

@@ -6,7 +6,7 @@ from uuid import uuid4
 from typing import Any, Callable, Literal, Mapping, Self, TypeAlias, cast
 
 import cloudpickle
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -21,7 +21,13 @@ from pydantic import (
 )
 
 from theseus.base import Chip, SUPPORTED_CHIPS, ShardingPolicy
-from theseus.config import build
+from theseus.config import (
+    build,
+    field_values,
+    job_components,
+    merge_config,
+    set_field_value,
+)
 from theseus.job import BasicJob
 from theseus.registry import JOBS, is_builtin_job
 from theseus.store import QueryBuilder, SerializedQuery, _SerializedQueryBuilder
@@ -206,22 +212,15 @@ class Combobulation(BaseModel):
             raise ValueError("Combobulation config must be an OmegaConf YAML string")
         # A resumed analysis can retain fields declared by its training job.
         with open_dict(execution.config):
-            configuration = OmegaConf.merge(
-                execution.config,
-                OmegaConf.create(serialized_config),
+            configuration = merge_config(
+                execution.config, OmegaConf.create(serialized_config), *execution.jobs
             )
         OmegaConf.set_struct(configuration, True)
         execution._configuration = cast(DictConfig, configuration)
         return execution
 
     def model_post_init(self, __context: Any) -> None:
-        schemas: list[type[Any]] = []
-        for job in self.jobs:
-            declared = job.config()
-            schemas.extend(
-                declared if isinstance(declared, (list, tuple)) else [declared]
-            )
-        configuration = cast(DictConfig, build(*schemas))
+        configuration = cast(DictConfig, build(*job_components(*self.jobs)))
         OmegaConf.set_struct(configuration, True)
         self._configuration = configuration
 
@@ -234,6 +233,50 @@ class Combobulation(BaseModel):
     def config(self) -> DictConfig:
         """Return the mutable, structured configuration shared by all steps."""
         return self._configuration
+
+    def config_with_overrides(
+        self, overrides: DictConfig | list[str] | None
+    ) -> DictConfig:
+        """Copy the execution config and apply the requested overrides.
+
+        Args:
+            overrides: A config or a list of `key=value` arguments in order.
+                Assigning `data.weights={}` clears all weights. Assigning
+                `data.weights.fineweb=0.5` changes only that entry.
+
+        Returns:
+            The configuration to use for this run.
+        """
+        if isinstance(overrides, DictConfig):
+            return merge_config(self.config, overrides, *self.jobs)
+        result = self.config.copy()
+        if not overrides:
+            return result
+
+        fields = field_values(self.config, *self.jobs)
+        for override in overrides:
+            key, sep, raw = override.partition("=")
+            if not sep:
+                raise ValueError("Configuration overrides must be key=value")
+            owner = next(
+                (name for name in fields if key == name or key.startswith(name + ".")),
+                None,
+            )
+            if owner is None:
+                result.merge_with_dotlist([override])
+                continue
+            if owner != key:
+                current = OmegaConf.select(result, owner)
+                if isinstance(current, ListConfig):
+                    result.merge_with_dotlist([override])
+                    continue
+                if not isinstance(current, DictConfig):
+                    raise ValueError(f"Set {owner} as a mapping before editing {key}")
+                OmegaConf.set_struct(current, False)
+            parsed = OmegaConf.from_dotlist([f"value={raw}"])
+            value = dict(parsed.items_ex(resolve=False))["value"]
+            set_field_value(result, key, value)
+        return result
 
     def healthcheck(self) -> bool:
         """Return whether the execution has a job and no missing config values."""
@@ -387,7 +430,7 @@ class Combobulation(BaseModel):
     def _replace(self, **changes: Any) -> Self:
         values = {name: getattr(self, name) for name in type(self).model_fields}
         updated = type(self).model_validate({**values, **changes})
-        configuration = OmegaConf.merge(updated.config, self.config)
+        configuration = merge_config(updated.config, self.config, *updated.jobs)
         OmegaConf.set_struct(configuration, True)
         updated._configuration = cast(DictConfig, configuration)
         return updated

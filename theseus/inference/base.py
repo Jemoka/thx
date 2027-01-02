@@ -37,11 +37,13 @@ from loguru import logger
 from theseus.model.flextape import slap
 from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
+from theseus.model.parameterization import ParametrizationConfig
 from theseus.model.utils import can_log_cache_overflow
 from theseus.job import CheckpointedJob, LoggingJob
 from theseus.base.axis import BATCH_AXES
 from theseus.base import Axis, ExecutionSpec, Node, PyTree
 from theseus.config import configure, current_config, field
+from theseus.jit import jit
 from theseus.data.datasets.dataset import ChatTemplate, ChatTurn
 from theseus.data.tokenizer import (
     HuggingFaceTokenizer,
@@ -127,7 +129,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
 
     @classmethod
     def config(cls) -> List[type[Any]]:
-        return [InferenceConfig, *cls.MODEL.gather()]
+        return [InferenceConfig, ParametrizationConfig, *cls.MODEL.gather()]
 
     #### construction ####
 
@@ -255,18 +257,15 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
         """Return a params-only, sharded shape tree for partial restoration."""
         shapes = jax.eval_shape(self._new_state, self.key)
         self.state_sharding = self._get_state_sharding(shapes)
-        state = jax.eval_shape(
-            jax.jit(self._new_state, out_shardings=self.state_sharding), self.key
-        )
+        new_state = jit(self._new_state, out_shardings=self.state_sharding)
+        state = new_state.eval_shape(self.key)
         return {"params": state.params}
 
     def initialize(self) -> None:
         """Initialize inference state from the configured model."""
         shapes = jax.eval_shape(self._new_state, self.key)
         self.state_sharding = self._get_state_sharding(shapes)
-        self.state = jax.jit(self._new_state, out_shardings=self.state_sharding)(
-            self.key
-        )
+        self.state = jit(self._new_state, out_shardings=self.state_sharding)(self.key)
 
     def surgery(self, partial: PyTree[bool]) -> PyTree[Any]:
         """Initialize only parameter leaves missing from a restored checkpoint."""
@@ -275,7 +274,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
             self.template,
             partial,
         )
-        return jax.jit(
+        return jit(
             lambda key: jax.tree.map(
                 lambda value, needed: value if needed else None,
                 {"params": self._new_state(key).params},
@@ -642,7 +641,7 @@ class InferenceJob(CheckpointedJob[C], LoggingJob[C], Generic[C, M]):
             top_p,
             chunk_sharding,
         )
-        jitted_chunk = jax.jit(
+        jitted_chunk = jit(
             evaluate_chunk,
             in_shardings=(self.state_sharding, chunk_sharding, chunk_sharding, None),
             out_shardings=(None, chunk_sharding),

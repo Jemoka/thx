@@ -8,6 +8,12 @@ import flax.linen as nn
 from theseus.base.axis import ShardingPlan
 from theseus.config import field, configure, patch
 from omegaconf import OmegaConf
+from theseus.model.parameterization import (
+    ActivationGroup,
+    ParameterGroup,
+    parameterization,
+    scale_activation,
+)
 from theseus.model.axes import Axes
 from theseus.model.module import Module
 from theseus.model.loss import cross_entropy
@@ -67,18 +73,20 @@ class Llama(Module):
 
         self.wte: Any = self.param(
             "wte",
-            nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.VOCAB.value, Axes.N_EMBD.value),
+            parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.TOKEN_EMBEDDING,
+                axes=(Axes.VOCAB.value, Axes.N_EMBD.value),
             ),
             (self.vocab_size, self.n_embd),
             self._param_dtype,
         )
         self.lm_head: Any = self.param(
             "lm_head",
-            nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.VOCAB.value, Axes.N_EMBD.value),
+            parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.READOUT,
+                axes=(Axes.VOCAB.value, Axes.N_EMBD.value),
             ),
             (self.vocab_size, self.n_embd),
             self._param_dtype,
@@ -101,7 +109,7 @@ class Llama(Module):
     def unembed(
         self, x: jax.Array, targets: jax.Array | None = None
     ) -> tuple[jax.Array, jax.Array | None]:
-        x = self.ln_f(x)
+        x = scale_activation(self.ln_f(x), ActivationGroup.READOUT)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
         logits = x @ head.T

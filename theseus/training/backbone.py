@@ -16,6 +16,7 @@ from typing import Any, List, Type
 import jax
 
 from theseus.config import field, configure
+from theseus.jit import jit
 from theseus.model.module import Module
 from theseus.model.models.contrib.llama import Llama
 from theseus.model.models.contrib.qwen import Qwen
@@ -96,5 +97,5 @@ class BackbonedTrainer(BaseTrainer[BaseTrainerConfig, Module]):
             sharding.params,
         )
         self._set_state(
-            jax.jit(self._make_state, out_shardings=sharding)(self._cast_params(params))
+            jit(self._make_state, out_shardings=sharding)(self._cast_params(params))
         )

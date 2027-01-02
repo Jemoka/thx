@@ -44,16 +44,19 @@ from theseus.base import ExecutionSpec, Node
 from theseus.base.axis import BATCH_AXES, ParameterShardingContext
 from theseus.job import BasicJob, CometLoggingJob, RestoreableJob
 from theseus.config import field, configure, configuration, current_config
+from theseus.jit import jit
 from theseus.data.datasets import DatasetComponent
 
 from theseus.model.flextape import slap
 from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
+from theseus.model.parameterization import ParametrizationConfig
 from theseus.model.debug import Debugger
 
 from theseus.base import PyTree, Topology
 from theseus.training.profiler import Profiler
 from theseus.training.optimizers import AdamW, Optimizer
+from theseus.training.parameterization import Parameterizer
 from theseus.training.schedules import Schedule
 from theseus.training.utils import (
     find_accumulation_steps,
@@ -129,7 +132,11 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
     def config(cls) -> List[Type[Any]]:
         return (
             cls._config()
-            + [cls.CONFIG, *(analysis.CONFIG for analysis in cls.ANALYSIS)]
+            + [
+                cls.CONFIG,
+                ParametrizationConfig,
+                *(analysis.CONFIG for analysis in cls.ANALYSIS),
+            ]
             + super().config()
         )
 
@@ -188,8 +195,11 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
 
     @cached_property
     def optimizer(self) -> optax.GradientTransformation:
-        """Build and cache the optimizer using the trainer's cached schedule."""
-        return self.OPTIMIZER.optimizer(self.schedule, configure(self.OPTIMIZER.config))
+        """Build the scheduled optimizer, then scale its updates by parameter group."""
+        tx = self.OPTIMIZER.optimizer(self.schedule, configure(self.OPTIMIZER.config))
+        parameterizer = configure(Parameterizer)
+        parameters = parameterizer.bind(self.model, self._init_tokens)
+        return parameterizer.scale(tx, parameters)
 
     @cached_property
     def model(self) -> M:
@@ -240,12 +250,12 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             NamedSharding(self.mesh, P()),  # type: ignore[no-untyped-call]
         )
         self.key, self.init_key, self.dropout_key = jax_random.split(root_key, num=3)
-        # Populate both caches while configuration is active, before JAX tracing.
-        self.optimizer
-        logger.debug("TRAINER | Initializing Batch Config")
-        self._init_batch_config(topology)
-        logger.debug("TRAINER | Hydrating Data Loaders")
         try:
+            # Populate both caches while configuration is active, before JAX tracing.
+            self.optimizer
+            logger.debug("TRAINER | Initializing Batch Config")
+            self._init_batch_config(topology)
+            logger.debug("TRAINER | Hydrating Data Loaders")
             self._init_data(spec)
         except Exception:
             self.finish()
@@ -464,9 +474,9 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             parameter_fwdbwd_mapping=parameter_fwdbwd_rules,
             parameter_update_mapping=optim_state_rules,
         )
-        self.state_template: train_state.TrainState = jax.eval_shape(
-            jax.jit(self._new_state, out_shardings=self.state_sharding),
-            self.init_key,
+        new_state = jit(self._new_state, out_shardings=self.state_sharding)
+        self.state_template: train_state.TrainState = new_state.eval_shape(
+            self.init_key
         )
 
     def _cast_params(self, params: PyTree[jax.Array]) -> PyTree[jax.Array]:
@@ -489,8 +499,14 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
 
         return jax.tree_util.tree_map(cast_leaf, params)  # type: ignore[no-any-return]
 
+    @property
+    def _init_tokens(self) -> jax.ShapeDtypeStruct:
+        """Describe the tokens used to initialize and inspect the model."""
+        return jax.ShapeDtypeStruct((1, self.args.block_size), jnp.int32)  # type: ignore[no-untyped-call]
+
     def _new_state(self, key: jax.Array) -> train_state.TrainState:
-        dummy_input = jnp.ones((1, self.args.block_size), dtype=jnp.int32)
+        tokens = self._init_tokens
+        dummy_input = jnp.ones(tokens.shape, dtype=tokens.dtype)
         variables = self.model.init(key, dummy_input)
         params = self._cast_params(variables["params"])
         return self._make_state(params)
@@ -514,7 +530,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         """Initialize a new training state from scratch."""
         logger.debug("TRAINER | Initializing Model Parameters, State, and Optimizers")
         sharding = jax.tree.map(lambda leaf: leaf.sharding, self.template)
-        self._set_state(jax.jit(self._new_state, out_shardings=sharding)(self.init_key))
+        self._set_state(jit(self._new_state, out_shardings=sharding)(self.init_key))
 
     def surgery(self, partial: PyTree[bool]) -> PyTree[Any]:
         """Initialize only state leaves missing from a restored checkpoint."""
@@ -523,7 +539,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
             self.template,
             partial,
         )
-        return jax.jit(
+        return jit(
             lambda key: jax.tree.map(
                 lambda value, needed: value if needed else None,
                 self._new_state(key),
@@ -1016,7 +1032,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
 
         assert self.spec.topology is not None
         replicated = NamedSharding(self.mesh, P())  # type: ignore[no-untyped-call]
-        valid_step_inner_jit = jax.jit(
+        valid_step_inner_jit = jit(
             partial(
                 self.val_step,
                 sharding=self.sharding_context,
@@ -1100,7 +1116,7 @@ class BaseTrainer(RestoreableJob[C], CometLoggingJob[C], Generic[C, M]):
         # such as MoE router biases. The loop drops aux inside jit so XLA
         # can prune any values the subclass didn't use.
         def compile_step(formats: train_state.TrainState) -> jax.stages.Wrapped:
-            return jax.jit(
+            return jit(
                 lambda *args: step(*args)[:-1],
                 in_shardings=(formats, data_shard, None, None),
                 out_shardings=(formats, None, None, None),

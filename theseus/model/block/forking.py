@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import flax.linen as nn
 from jax import lax
 
+from theseus.model.parameterization import ParameterGroup, parameterization
 from theseus.model.block.block import Block
 from theseus.model.attention import Attention, ForkingAttention, RotaryForkingAttention
 from theseus.model.layers.layernorm import LayerNorm
@@ -76,11 +77,11 @@ class ThoughtBlock(Block):
             token_index=token_index,
             deterministic=deterministic,
         )
-        x = x + jnp.einsum("bl,blh->blh", exponentiated_scores, attn_out)
+        x = self.residual(x, jnp.einsum("bl,blh->blh", exponentiated_scores, attn_out))
 
         # MLP with score weighting
         mlp_out = self.mlp(self.ln_2(x), **kwargs)
-        x = x + jnp.einsum("bl,blh->blh", exponentiated_scores, mlp_out)
+        x = self.residual(x, jnp.einsum("bl,blh->blh", exponentiated_scores, mlp_out))
 
         return x, cumulative_scores, token_index
 
@@ -133,9 +134,10 @@ class ForkingBlock(ThoughtBlock):
         self.forking_score = nn.Dense(
             2,
             use_bias=False,
-            kernel_init=nn.with_logical_partitioning(
+            kernel_init=parameterization(
                 jax.nn.initializers.normal(stddev=0.02),
-                (Axes.N_EMBD.value, Axes.N_FORK.value),
+                group=ParameterGroup.FORK_SCORE,
+                axes=(Axes.N_EMBD.value, Axes.N_FORK.value),
             ),
             param_dtype=jnp.float32,
             dtype=jnp.bfloat16,
@@ -289,9 +291,10 @@ class ForkingBlock(ThoughtBlock):
         initializer = nn.initializers.normal(stddev=1 / jnp.sqrt(self.n_embd))
         embedding = self.param(
             "fork_embedding",
-            nn.with_logical_partitioning(
+            parameterization(
                 initializer,
-                (Axes.N_EMBD.value,),
+                group=ParameterGroup.FORK_EMBEDDING,
+                axes=(Axes.N_EMBD.value,),
             ),
             (self.n_embd,),
         )

@@ -50,26 +50,27 @@ The path string uses `/` as a separator and maps directly to a nested YAML struc
 `build(*classes)` collects config fields from every class you pass in (plus any dataclass-typed sub-fields) and returns a fully-structured OmegaConf config with defaults filled in:
 
 ```python
+from omegaconf import OmegaConf
 from theseus.config import build
+from theseus.experiments.models.gpt import PretrainGPT
 
-cfg = build(BaseTrainerConfig, GPT)
+cfg = build(*PretrainGPT.config())
 print(OmegaConf.to_yaml(cfg))
 ```
 
 Internally this runs through three stages.
 
-### Stage 1 — DFS class expansion (`generate_canonical_config`)
+### Stage 1 — Class expansion
 
-`build()` calls `generate_canonical_config(*classes)`. Before collecting fields it recursively expands any field whose type is itself a dataclass:
+`generate_canonical_config()` visits each component schema and its nested
+dataclasses once. Each annotated field owns a complete value, which can be a
+scalar, a list or a dictionary.
 
-```
-BaseTrainerConfig
-  └─ has field `optimizer_cfg: AdamWConfig`   ← dataclass type → recurse
-AdamWConfig
-  └─ lr: float = field("optimization/lr", ...)
-```
-
-This means you can compose arbitrarily nested config dataclasses and `build()` sees the full flat set of annotated fields.
+For example, `data.addition.samples` holds sample counts by split. An edit
+to `data.addition.samples.train` preserves the other splits. Assigning
+`data.addition.samples={train: 60}` replaces the entire dictionary.
+Assigning `{}` clears it, including when overriding a saved checkpoint
+during a branch or resume.
 
 ### Stage 2 — Key union (LUB)
 
@@ -92,7 +93,7 @@ For default values, the first non-`None` value wins. If two classes declare the 
 }
 ```
 
-This is then handed to `OmegaConf.create()` with `set_struct=True` (no unknown keys allowed), producing the final config object.
+`OmegaConf.create()` builds the config. Sections have fixed field names. Dictionary values accept their own keys.
 
 ### Generated YAML
 
@@ -144,13 +145,11 @@ with configuration(cfg.config):
 
 `configuration(cfg)` uses a `ContextVar` (`_current_config`) — Python's per-async-task / per-thread context isolation primitive. Setting the config in one coroutine or thread doesn't affect others.
 
-`configure(cls)` calls `hydrate(cls, config)` which:
-
-1. Flattens the OmegaConf object back to `"a/b/c"` → value pairs.
-2. Iterates over `fields(cls)`, matching each `th_config_field` key to the flat config.
-3. For fields whose type is itself a dataclass, recurses via `hydrate(sub_cls, config)`.
-4. For plain `Module` subclasses (Flax), calls `cls(**init_kwargs)` directly.
-5. For pure-Python dataclasses, uses `OmegaConf.structured` + `OmegaConf.merge` to get typed coercion.
+`configure(cls)` calls `hydrate(cls, config)`. It reads only the paths declared by
+the component and its nested dataclasses. A missing path can use the class
+default. Flax modules receive arguments directly, including `???` for unresolved
+fields in partial configs. Other dataclasses use `OmegaConf.structured` for type
+conversion and keep their own defaults when a shared setting is unresolved.
 
 ### Inside a Flax `setup()`
 

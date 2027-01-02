@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from theseus.config import build, configuration
+from theseus.model.parameterization import ParametrizationConfig
 from theseus.model.flextape import slap
 from theseus.model.models.base import GPT
 from theseus.model.models.contrib.gpt_neox import GPTNeoX
@@ -18,8 +20,9 @@ from theseus.model.unembed import unembed
 
 
 @pytest.mark.parametrize("cls", [GPT, GPTNeoX, Llama, Marin, Qwen, Qwen3_5, Thoughtbubbles])
+@pytest.mark.parametrize("scale", [1.0, 0.5])
 @pytest.mark.parametrize("mode", ["train", "evaluate", "predict", "both"])
-def test_model_lowering(cls, mode):
+def test_model_lowering(cls, scale, mode):
     """Compare the full StableHLO text, including both gradients during training."""
     args = (
         jax.ShapeDtypeStruct((2, 4097, 32), jnp.bfloat16),
@@ -30,7 +33,10 @@ def test_model_lowering(cls, mode):
     def project(x, w, targets):
         """Exercise each model with the final normalization already applied."""
         model = SimpleNamespace(
-            wte=w, lm_head=w, ln_f=lambda x: x, _activation_dtype=x.dtype
+            wte=w,
+            lm_head=w,
+            ln_f=lambda x: x,
+            _activation_dtype=x.dtype,
         )
         return cls.unembed(model, x, targets)
 
@@ -50,10 +56,16 @@ def test_model_lowering(cls, mode):
             fn = jax.value_and_grad(fn, (0, 1))
         return jax.jit(fn).lower(*args).as_text()
 
-    expected = lower(unembed, False)
-    assert lower(project, True) == expected
-    if mode != "predict":
-        assert lower(project, False) != expected
+    def reference(x, w, targets):
+        return unembed(x * scale, w, targets)
+
+    cfg = build(ParametrizationConfig)
+    cfg.optimization.parameterization.activation_scale.readout = scale
+    with configuration(cfg):
+        expected = lower(reference, False)
+        assert lower(project, True) == expected
+        if mode != "predict":
+            assert lower(project, False) != expected
 
 
 def test_unembed_declines_cross_token_transform():

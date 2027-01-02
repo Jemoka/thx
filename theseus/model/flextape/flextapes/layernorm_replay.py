@@ -6,6 +6,8 @@ These alternatives use custom reverse passes and do not support jax.jvp.
 import jax
 import jax.numpy as jnp
 
+from theseus.jit import jit
+
 from .layernorm_shared import LayerNormPattern
 
 
@@ -119,7 +121,7 @@ class DeferredSquare(LayerNormPattern):
         return (grad * (2 * x),)
 
     @staticmethod
-    @jax.jit
+    @jit
     def _variance(x: jax.Array) -> jax.Array:
         """Finish the variance derivative separately, as in jnp.var."""
         return LayerNormPattern._mean(

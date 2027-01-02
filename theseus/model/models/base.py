@@ -8,6 +8,12 @@ from theseus.model.block import Block, RoPEBlock
 from theseus.model.layers import LayerNorm
 from theseus.model.axes import Axes
 from theseus.model.module import Module
+from theseus.model.parameterization import (
+    ActivationGroup,
+    ParameterGroup,
+    parameterization,
+    scale_activation,
+)
 from theseus.model.loss import cross_entropy
 
 from theseus.base.axis import ShardingPlan
@@ -42,13 +48,14 @@ class GPT(Module):
         # Token embedding table
         self.wte: jax.Array = self.param(
             "wte",
-            nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.VOCAB.value, Axes.N_EMBD.value),
+            parameterization(
+                nn.initializers.normal(0.02),
+                axes=(Axes.VOCAB.value, Axes.N_EMBD.value),
+                group=ParameterGroup.TOKEN_EMBEDDING,
             ),
             (self.vocab_size, self.n_embd),
             self._param_dtype,
-        )  # type: ignore
+        )
 
         self.setup_positions()
 
@@ -78,13 +85,14 @@ class GPT(Module):
         if self.pos_embed == "learned":
             self.wpe: jax.Array = self.param(
                 "wpe",
-                nn.with_logical_partitioning(
-                    nn.initializers.normal(stddev=0.02),
-                    (Axes.BLOCK_SIZE.value, Axes.N_EMBD.value),
+                parameterization(
+                    nn.initializers.normal(0.02),
+                    axes=(Axes.BLOCK_SIZE.value, Axes.N_EMBD.value),
+                    group=ParameterGroup.POSITION_EMBEDDING,
                 ),
                 (self.block_size, self.n_embd),
                 self._param_dtype,
-            )  # type: ignore
+            )
 
     #### project ####
 
@@ -147,6 +155,9 @@ class GPT(Module):
         self, x: jax.Array, targets: jax.Array | None = None
     ) -> tuple[jax.Array, jax.Array | None]:
         """Return vocabulary logits and optional mean cross-entropy."""
+        # Scaling the shared weights would also change the input embeddings.
+        x = scale_activation(self.ln_f(x), ActivationGroup.READOUT)
+
         # owo, what's this? A "high-performance library" doing naive unembedding!?
         #
         # Meet your first FlexTape. You write ordinary JAX, and theseus looks
@@ -159,7 +170,7 @@ class GPT(Module):
         #
         # To see how this works, look at
         # `theseus/model/flextape/flextapes/unembed.py`.
-        logits = self.ln_f(x) @ self.wte.astype(self._activation_dtype).T
+        logits = x @ self.wte.astype(self._activation_dtype).T
         return logits, cross_entropy(logits, targets) if targets is not None else None
 
     #### decode ####

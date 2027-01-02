@@ -16,6 +16,12 @@ from omegaconf import OmegaConf
 from theseus.base.axis import Axis
 from theseus.base.axis import ShardingPlan
 from theseus.config import configure, field, patch
+from theseus.model.parameterization import (
+    ActivationGroup,
+    ParameterGroup,
+    parameterization,
+    scale_activation,
+)
 from theseus.model.axes import Axes
 from theseus.model.block.qwen_3_5 import Qwen3_5DecoderBlock, Qwen3_5LinearDecoderBlock
 from theseus.model.layers import RMSNorm
@@ -94,18 +100,20 @@ class Qwen3_5(Module):
     def setup(self) -> None:
         self.wte = self.param(
             "wte",
-            nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.VOCAB.value, Axes.N_EMBD.value),
+            parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.TOKEN_EMBEDDING,
+                axes=(Axes.VOCAB.value, Axes.N_EMBD.value),
             ),
             (self.vocab_size, self.n_embd),
             self._param_dtype,
         )
         self.lm_head = self.param(
             "lm_head",
-            nn.with_logical_partitioning(
-                nn.initializers.normal(stddev=0.02),
-                (Axes.VOCAB.value, Axes.N_EMBD.value),
+            parameterization(
+                nn.initializers.normal(0.02),
+                group=ParameterGroup.READOUT,
+                axes=(Axes.VOCAB.value, Axes.N_EMBD.value),
             ),
             (self.vocab_size, self.n_embd),
             self._param_dtype,
@@ -144,7 +152,7 @@ class Qwen3_5(Module):
     def unembed(
         self, x: jax.Array, targets: jax.Array | None = None
     ) -> tuple[jax.Array, jax.Array | None]:
-        x = self.ln_f(x)
+        x = scale_activation(self.ln_f(x), ActivationGroup.READOUT)
         x = x.astype(self._activation_dtype)
         head = jnp.asarray(self.lm_head, dtype=self._activation_dtype)
         logits = x @ head.T

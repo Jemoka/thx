@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+from flax import linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -13,6 +14,16 @@ from theseus.training.optimizers import AdamW, Muon, Optimizer, SGD, SGDConfig, 
 
 
 class OptimizerModel(Module):
+    @nn.compact
+    def __call__(self, tokens):
+        """Expose the same ungrouped weight tree used by the reference optimizers."""
+        return {
+            "dense": self.param("dense", nn.initializers.ones, (2, 2)),
+            "embed": self.param("embed", nn.initializers.ones, (3, 2)),
+            "lm_head": self.param("lm_head", nn.initializers.ones, (2, 3)),
+            "bias": self.param("bias", nn.initializers.zeros, (2,)),
+        }
+
     @classmethod
     def components(cls):
         return []
@@ -35,6 +46,7 @@ def test_declared_optimizer_matches_legacy_updates(name, optimizer):
     trainer = object.__new__(Trainer)
     trainer.schedule = optax.linear_schedule(0.01, 0.001, 3)
     with configuration(cfg):
+        trainer.args = configure(Trainer.CONFIG)
         actual = trainer.optimizer
         assert trainer.optimizer is actual
         factory, schema = optimizer.optimizer, optimizer.config
@@ -63,8 +75,6 @@ def test_declared_optimizer_matches_legacy_updates(name, optimizer):
 
 
 def test_muon_logical_axes_preserve_mixed_optimizer_updates():
-    import flax.linen as nn
-
     params = {"wte": jnp.ones((3, 2)), "kernel": jnp.eye(2), "bias": jnp.ones(2)}
     annotated = {
         "wte": nn.LogicallyPartitioned(params["wte"], ("vocab", "embed")),
@@ -99,13 +109,15 @@ def test_default_optimizer_and_custom_config_override():
     trainer = object.__new__(SGDTrainer)
     trainer.schedule = optax.linear_schedule(0.1, 0.0, 2)
     with configuration(cfg):
+        trainer.args = configure(SGDTrainer.CONFIG)
         optimizer = trainer.optimizer
         assert trainer.optimizer is optimizer
-    params = jnp.array([1.0])
+    params = trainer.model.init(jax.random.key(0), jnp.ones((1, 4)))["params"]
     state = optimizer.init(params)
     for expected in (-0.2, -0.1, 0.0):
-        updates, state = optimizer.update(jnp.ones(1), state, params)
-        np.testing.assert_allclose(updates, [expected], atol=1e-7)
+        updates, state = optimizer.update(jax.tree.map(jnp.ones_like, params), state, params)
+        for update in jax.tree.leaves(updates):
+            np.testing.assert_allclose(update, expected, atol=1e-7)
         params = optax.apply_updates(params, updates)
 
 

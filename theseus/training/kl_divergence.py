@@ -25,6 +25,7 @@ from loguru import logger
 
 from theseus.base import PyTree, Topology, ExecutionSpec
 from theseus.config import field, configure
+from theseus.jit import jit
 from theseus.model.flextape import slap
 from theseus.training.base import BaseTrainer, BaseTrainerConfig, M
 from theseus.training.utils import scalar_metadata
@@ -162,7 +163,7 @@ class KLDivergenceTrainer(BaseTrainer[C, M], Generic[C, M]):
         multihost_utils.sync_global_devices("kl_snapshot:start")
         # The next training step expects the same layout as the old reference.
         state = type_cast(KLDivergenceTrainState, self.state)
-        snapshot = jax.jit(
+        snapshot = jit(
             lambda params: jax.tree.map(lambda x: x.astype(jnp.bfloat16), params),
             out_shardings=jax.tree.map(lambda x: x.format, state.base),
         )

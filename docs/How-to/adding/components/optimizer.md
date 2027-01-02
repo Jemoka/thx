@@ -71,6 +71,10 @@ Here `MyTrainer` is your existing experiment trainer. The trainer collects
 once, caching the result. You do not need a registry decorator or a YAML
 optimizer-name selector.
 
+For [per-group learning rates](../../mup.md), return updates matching the
+parameter tree. The trainer scales the completed updates after your
+transformation. Your factory still receives the same scalar schedule.
+
 The new field appears in the generated configuration:
 
 ```yaml

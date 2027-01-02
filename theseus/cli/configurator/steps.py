@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from omegaconf import OmegaConf
 
+from theseus.config import field_values, set_field_value
 from theseus.execute.combobulator import Combobulation, Step
 from theseus.job import BasicJob
 from theseus.registry import JOBS
@@ -92,22 +93,7 @@ def edit_steps(editor: "Configurator", action: str) -> None:
         }
     )
     # Carry over only fields still owned by the remaining jobs.
-    pending = [
-        (
-            "",
-            OmegaConf.to_container(updated.config, resolve=False),
-            OmegaConf.to_container(execution.config, resolve=False),
-        )
-    ]
-    while pending:
-        prefix, schema, previous = pending.pop()
-        if isinstance(schema, dict) and isinstance(previous, dict):
-            pending.extend(
-                (f"{prefix}.{str(key)}" if prefix else str(key), value, previous[key])
-                for key, value in schema.items()
-                if key in previous
-            )
-        elif prefix:
-            OmegaConf.update(updated.config, prefix, previous, merge=False)
+    for path, value in field_values(execution.config, *updated.jobs).items():
+        set_field_value(updated.config, path, value)
     editor.document.execution = updated.serialize().execution
     editor.document.config = updated.config

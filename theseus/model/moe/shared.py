@@ -31,6 +31,7 @@ import jax
 import jax.numpy as jnp
 
 from theseus.config import configure, field
+from theseus.model.parameterization import ParameterGroup, parameterization
 from theseus.model.axes import Axes
 from theseus.model.layers.mlp import QwenMLP
 from theseus.model.module import Module
@@ -74,8 +75,10 @@ class SharedGatedMoE(TopKSoftmaxMoE):
         """
         router = super().setup_router()
         return router.copy(
-            kernel_init=nn.with_logical_partitioning(
-                nn.initializers.zeros, (Axes.N_EMBD.value, Axes.N_EXPERT.value)
+            kernel_init=parameterization(
+                nn.initializers.zeros,
+                group=ParameterGroup.ROUTER,
+                axes=(Axes.N_EMBD.value, Axes.N_EXPERT.value),
             )
         )
 
@@ -87,8 +90,10 @@ class SharedGatedMoE(TopKSoftmaxMoE):
         )
         self.shared_expert_gate = self.router.copy(
             features=1,
-            kernel_init=nn.with_logical_partitioning(
-                nn.initializers.zeros, (Axes.N_EMBD.value, None)
+            kernel_init=parameterization(
+                nn.initializers.zeros,
+                group=ParameterGroup.SHARED_EXPERT_GATE,
+                axes=(Axes.N_EMBD.value, None),
             ),
         )
 

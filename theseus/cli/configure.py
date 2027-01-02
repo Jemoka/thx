@@ -58,10 +58,7 @@ def load_configuration(
                 merge=False,
             )
     execution = Combobulation.deserialize(document)
-    if any("=" not in value for value in overrides or []):
-        raise ValueError("Configuration overrides must be key=value")
-    execution.config.merge_with_dotlist(overrides or [])
-    document.config = execution.config
+    document.config = execution.config_with_overrides(overrides)
     return document
 
 

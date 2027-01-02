@@ -406,3 +406,19 @@ def test_cancel_edit_preserves_previous_changes(tmp_path, answers):
     assert execution.jobs == (CLIJob,)
     assert execution.config.cli.value == 17
     assert saved.execution.sharding.tp == 1
+
+
+def test_editor_preserves_then_replaces_a_declared_mapping():
+    job = "data/tokenize/addition"
+    editor = Configurator(
+        load_configuration(job, ["data.addition.samples={test: 4, train: 8}"])
+    )
+    editor.ask = Mock(side_effect=[f"1. {job}", "Fresh"])
+    edit_steps(editor, "Edit step")
+    assert editor.document.config.data.addition.samples == {"test": 4, "train": 8}
+
+    editor.ask = Mock(side_effect=[
+        "addition.samples", "config.data.addition.samples = {'test': 4, 'train': 8}", "{train: 8}"
+    ])
+    edit_fields(editor)
+    assert editor.document.config.data.addition.samples == {"train": 8}

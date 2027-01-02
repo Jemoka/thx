@@ -28,3 +28,19 @@ def test_build_keeps_parent_and_sibling_fields_in_nested_schemas():
     cfg.data.batch_size = 16
     assert hydrate(Trainer, cfg) == Trainer(Optimizer(Schedule(0.02), 0.9), 200)
     assert hydrate(Data, cfg) == Data(16)
+
+
+def test_partial_module_preserves_a_conflicting_field_until_overridden():
+    from flax import linen as nn
+
+    class First(nn.Module):
+        width: int = field("architecture/width", default=16)
+
+    @dataclass
+    class Second:
+        width: int = field("architecture/width", default=32)
+
+    cfg = build(First, Second)
+    assert hydrate(First, cfg).width == "???"
+    assert hydrate(First, cfg, width=64).width == 64
+    assert hydrate(Second, cfg).width == 32

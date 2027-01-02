@@ -11,6 +11,12 @@ import flax.linen as nn
 
 from typing import Optional, Tuple, List, Any, Type
 
+from theseus.model.parameterization import (
+    ActivationGroup,
+    ParameterGroup,
+    parameterization,
+    scale_activation,
+)
 from theseus.model.loss import cross_entropy
 from theseus.model.models.base import GPT
 from theseus.model.block.forking import (
@@ -86,13 +92,14 @@ class Thoughtbubbles(GPT):
         # Keep the token table in float32 even with lower-precision parameters.
         self.wte: jax.Array = self.param(
             "wte",
-            nn.with_logical_partitioning(
+            parameterization(
                 nn.initializers.normal(stddev=0.02),
-                (Axes.VOCAB.value, Axes.N_EMBD.value),
+                group=ParameterGroup.TOKEN_EMBEDDING,
+                axes=(Axes.VOCAB.value, Axes.N_EMBD.value),
             ),
             (self.vocab_size, self.n_embd),
             jnp.float32,
-        )  # type: ignore
+        )
 
         self.setup_positions()
 
@@ -201,6 +208,7 @@ class Thoughtbubbles(GPT):
         Standard unembed - used when no forking state provided.
         """
         x = self.ln_f(x)
+        x = scale_activation(x, ActivationGroup.READOUT)
         logits = x @ self.wte.astype(jnp.bfloat16).T
         return logits, cross_entropy(logits, targets) if targets is not None else None
 

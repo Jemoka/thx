@@ -43,6 +43,7 @@ from theseus.base.axis import BATCH_AXES
 from theseus.base import ExecutionSpec, Node
 
 from theseus.config import field, configure
+from theseus.jit import jit
 from theseus.inference.base import InferenceJob, M
 from theseus.model.axes import model_axis_rules
 from theseus.model.module import Module
@@ -557,7 +558,7 @@ class EncodingEvaluation(Evaluation):
         if self._chunk_jit is None:
             self._evaluator_ref = inference
             data_sharding = NamedSharding(inference.mesh, data_pspec)
-            self._chunk_jit = jax.jit(
+            self._chunk_jit = jit(
                 self._chunk_step,
                 in_shardings=(
                     inference.state_sharding,
@@ -809,7 +810,7 @@ class PerplexityEvaluation(Evaluation):
         if self._chunk_jit is None:
             self._evaluator_ref = inference
             data_sharding = NamedSharding(inference.mesh, data_pspec)
-            self._chunk_jit = jax.jit(
+            self._chunk_jit = jit(
                 self._chunk_step,
                 in_shardings=(
                     inference.state_sharding,
@@ -1154,7 +1155,7 @@ class PerplexityComparisonEvaluation(Evaluation):
             self._evaluator_ref = inference
             data_sharding = NamedSharding(inference.mesh, data_pspec)
             prefix_lens_sharding = NamedSharding(inference.mesh, prefix_lens_pspec)
-            self._chunk_jit = jax.jit(
+            self._chunk_jit = jit(
                 self._chunk_step,
                 in_shardings=(
                     inference.state_sharding,

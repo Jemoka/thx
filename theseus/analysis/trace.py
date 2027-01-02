@@ -6,6 +6,7 @@ from typing import Any, Callable
 import flax.linen as nn
 import jax
 
+from theseus.jit import jit
 from theseus.model.debug import DebugInputs
 
 
@@ -22,7 +23,7 @@ class AnalysisTrace:
         self.trace, self.target = trace, target
         self.select, self.analyze = select, analyze
         self.selected: str | list[str] | None = None
-        self.compute = jax.jit(self._compute)
+        self.compute = jit(self._compute)
 
     def __call__(self, *args: Any) -> Any:
         if self.selected is None:

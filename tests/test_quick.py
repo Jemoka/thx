@@ -6,7 +6,7 @@ from omegaconf import OmegaConf
 
 import theseus.registry as registry
 from theseus.base import ShardingPolicy, ExecutionSpec, Node
-from theseus.config import configuration, configure, current_config, field
+from theseus.config import build, configuration, configure, current_config, field
 from theseus.execute import Combobulation, DispatchSpec
 from theseus.job import BasicJob
 from theseus.quick import QuickQuery, init, quick
@@ -66,6 +66,7 @@ class QuickSpecJob(FakeJob, BasicJob[QuickConfig]):
 class AnalysisConfig(QuickConfig):
     label: str = field("analysis/label", default="default")
     sequence: str = field("analysis/sequence")
+    weights: dict[str, float] = field("analysis/weights", default_factory=dict)
 
 
 class AnalysisJob(FakeJob):
@@ -261,6 +262,10 @@ def test_explicit_build_and_selection_keep_analysis_keys(
         assert q.config.analysis.label == "kept"
         assert OmegaConf.is_missing(q.config.analysis, "sequence")
         q.config.analysis.sequence = "new sequence"
+        q.config.analysis.weights.train = 0.75
+        getattr(q.find().name("source"), selection)()
+        q.config.analysis.weights.test = 0.25
+        assert q.config.analysis.weights == {"train": 0.75, "test": 0.25}
         assert OmegaConf.is_struct(q.config)
         with pytest.raises(AttributeError):
             q.config.analysis.typo = "invalid"
@@ -271,13 +276,63 @@ def test_explicit_build_and_selection_keep_analysis_keys(
 
         # Rebuilding with fewer defaults must retain analysis config and edits.
         q.config.quick.value = 7
-        q.build(FakeJob, "other")
+        extra = OmegaConf.create(
+            {"report": {"split": "test"}, "quick": {"split": "${report.split}"}}
+        )
+        q.build(FakeJob, "other", config=extra)
+        assert q.config.report.split == "test"
         assert instance.finished
         assert q.config.quick.value == 7
         assert q.config.analysis.label == "kept"
         assert q.config.analysis.sequence == "new sequence"
+
+        getattr(q.find().name("source"), selection)()
+        assert q.config.quick.value == 5
+        assert q.config.quick.split == "test"
+        assert q.config.analysis.sequence == "new sequence"
         assert q.base == nodes[1]
         assert current_config() is q.config
+
+
+@pytest.mark.parametrize(
+    "job,saved_job",
+    [(AnalysisJob, "gpt/train/pretrain"), ("gpt/train/pretrain", "tests/unregistered")],
+)
+def test_legacy_checkpoint_replaces_transferred_scales_and_maps(tmp_path, job, saved_job):
+    store = ObjectStore.local(str(tmp_path))
+    scaled = OmegaConf.from_dotlist([
+        "optimization.parameterization.activation_scale.residual=0.5",
+        "optimization.parameterization.activation_scale.readout=0.25",
+        "optimization.parameterization.activation_scale.query=0.7",
+        "optimization.parameterization.initialization_multipliers.mlp_up=0.01",
+        "optimization.lr=0.001", "optimization.parameterization.lr_multipliers.norm=0",
+    ])
+    for name, config in [("scaled", scaled), ("legacy", {"optimization": {"lr": 0.002}})]:
+        node = Node(name=name, nonce="abcdef", seq=1)
+        with store.blob(node, {"_x_checkpoint": True, "_x_job": saved_job}) as path:
+            OmegaConf.save(OmegaConf.create(config), path / "config.yaml")
+    store.close()
+    with quick(tmp_path) as q:
+        q.build(job, "target")
+        if job is AnalysisJob:
+            q.config.analysis.label = "kept"
+        else:
+            q.config.optimization.parameterization.lr_multipliers = {"mlp_up": 0.0}
+        q.find().name("scaled").branch()
+        assert q.config.optimization.parameterization.activation_scale.readout == 0.25
+        assert q.config.optimization.parameterization.lr_multipliers == {"norm": 0}
+        q.find().name("legacy").resume()
+        assert q.config.optimization.lr == 0.002
+        if job is AnalysisJob:
+            assert "parameterization" not in q.config.optimization
+            assert q.config.analysis.label == "kept"
+        else:
+            settings = q.spec().config.optimization.parameterization
+            scales = settings.activation_scale
+            assert scales.readout == scales.residual == scales.query == 1.0
+            defaults = build(*registry.JOBS[job].config()).optimization.parameterization
+            assert settings.initialization_multipliers == defaults.initialization_multipliers
+            assert settings.lr_multipliers == defaults.lr_multipliers
 
 
 def test_close_clears_selection_config_instance_and_sharding(tmp_path, monkeypatch):
@@ -593,7 +648,7 @@ def test_spec_requires_build(tmp_path):
         q.spec()
 
 
-def test_checkpoint_selection_only_reads_blob_metadata(tmp_path):
+def test_checkpoint_selection_only_reads_blob_and_schema_identity(tmp_path):
     from unittest.mock import patch
     from theseus.store import QueryBuilder
 
@@ -605,7 +660,7 @@ def test_checkpoint_selection_only_reads_blob_metadata(tmp_path):
             q.find().name("source").resume()
             assert q.config.quick.value == 5
         assert select.call_count == 1
-        assert select.call_args.kwargs == {"keys": ["blob"]}
+        assert select.call_args.kwargs == {"raw": True, "keys": ["blob", "_x_job"]}
 
 
 class MetadataQuickJob(BasicJob[QuickConfig]):
